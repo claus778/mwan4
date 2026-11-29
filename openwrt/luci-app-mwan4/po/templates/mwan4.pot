@@ -94,7 +94,7 @@ msgstr ""
 msgid "Timeout"
 msgstr ""
 
-msgid "offloaded"
+msgid "load pressure"
 msgstr ""
 
 msgid "Status expired: daemon may have stopped."

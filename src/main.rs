@@ -2522,7 +2522,7 @@ struct InterfaceStatus {
     tx_bps: f64,
     rx_bps: f64,
     load_pct: Option<f64>,
-    offloaded: bool,
+    load_pressure: bool,
     rtt_ms: f64,
     jitter_ms: f64,
     loss_rate: f64,
@@ -3157,6 +3157,17 @@ fn parse_proc_net_dev(content: &str) -> std::collections::HashMap<&str, (u64, u6
     map
 }
 
+fn reset_rate_sample(monitor: &mut WanMonitor) {
+    monitor.tx_bps = 0.0;
+    monitor.rx_bps = 0.0;
+    monitor.tx_bps_ewma = 0.0;
+    monitor.rx_bps_ewma = 0.0;
+    monitor.load_ewma_ready = false;
+    monitor.last_tx_bytes = None;
+    monitor.last_rx_bytes = None;
+    monitor.last_stats_at = None;
+}
+
 fn apply_rate_sample(monitor: &mut WanMonitor, rx: u64, tx: u64, now: Instant) {
     if let (Some(prev_tx), Some(prev_rx), Some(prev_at)) = (
         monitor.last_tx_bytes,
@@ -3190,8 +3201,10 @@ fn sample_all_interface_rates(monitors: &mut [WanMonitor], now: Instant) {
     if let Ok(table) = std::fs::read_to_string("/proc/net/dev") {
         let stats = parse_proc_net_dev(&table);
         for monitor in monitors.iter_mut() {
-            if let Some(&(rx, tx)) = stats.get(monitor.ifname.as_str()) {
-                apply_rate_sample(monitor, rx, tx, now);
+            match stats.get(monitor.ifname.as_str()) {
+                Some(&(rx, tx)) => apply_rate_sample(monitor, rx, tx, now),
+                // 网卡消失/改名后不能继续显示上一次的速率。
+                None => reset_rate_sample(monitor),
             }
         }
         return;
@@ -3212,6 +3225,7 @@ fn sample_interface_rates(monitor: &mut WanMonitor, now: Instant) {
         .and_then(|s| s.trim().parse::<u64>().ok())
     };
     let (Some(tx), Some(rx)) = (read("tx_bytes"), read("rx_bytes")) else {
+        reset_rate_sample(monitor);
         return;
     };
     apply_rate_sample(monitor, rx, tx, now);
@@ -3297,7 +3311,7 @@ fn write_status_file(
             tx_bps: (m.tx_bps * 100.0).round() / 100.0,
             rx_bps: (m.rx_bps * 100.0).round() / 100.0,
             load_pct: load_utilization(m).map(|u| (u * 10000.0).round() / 100.0),
-            offloaded: m.load_pressure_active,
+            load_pressure: m.load_pressure_active,
             rtt_ms: (m.lqe.rtt_ewma_ms.unwrap_or(0.0) * 100.0).round() / 100.0,
             jitter_ms: (m.lqe.jitter_ewma_ms * 100.0).round() / 100.0,
             loss_rate: (m.lqe.loss_rate() * 10000.0).round() / 100.0,

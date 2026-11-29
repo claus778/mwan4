@@ -50,7 +50,7 @@ LUCI_I18N_PKG_NAME = "luci-i18n-mwan4-zh-cn"
 PKG_VERSION = "1.0.4"
 # 注意：apk 对「同版本替换（1.0.0-r1 -> 1.0.0-r1）」**不会执行 post-install 钩子**，
 # 只有真正的版本升级才会跑（实机验证）。所以只要二进位/脚本有变，就必须递增 release。
-APK_RELEASE = "r5"
+APK_RELEASE = "r6"
 
 # 新生成金钥的位元数 / 可接受的最小位元数
 KEY_SIZE = 2048

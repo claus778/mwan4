@@ -100,8 +100,8 @@ msgstr "成功"
 msgid "Timeout"
 msgstr "超时"
 
-msgid "offloaded"
-msgstr "已分流"
+msgid "load pressure"
+msgstr "负载压力"
 
 msgid "Status expired: daemon may have stopped."
 msgstr "状态已过期，守护进程可能已停止。"

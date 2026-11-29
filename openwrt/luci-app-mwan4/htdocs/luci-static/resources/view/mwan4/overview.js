@@ -212,7 +212,7 @@ function wanSummary(statusData) {
 		return { level: 'muted', text: '0 / 0', tx: 0, rx: 0 };
 	var tx = 0, rx = 0;
 	for (var j = 0; j < list.length; j++) {
-		if (list[j].state !== 'UP') continue;
+		// 速率来自网卡计数器，与探针状态无关；DOWN 线也可能仍有既有连接在跑。
 		tx += list[j].tx_bps || 0;
 		rx += list[j].rx_bps || 0;
 	}
@@ -236,18 +236,27 @@ function pwText(iface) {
 }
 
 function formatRate(bps) {
-	if (!bps || bps < 1000) return '0 bps';
-	var units = ['Kbps', 'Mbps', 'Gbps'];
+	bps = Number(bps);
+	if (!isFinite(bps) || bps <= 0) return '0 bps';
+	if (bps < 1000) return Math.round(bps) + ' bps';
+	var units = ['Kbps', 'Mbps', 'Gbps', 'Tbps'];
 	var v = bps / 1000, i = 0;
 	while (v >= 1000 && i < units.length - 1) { v /= 1000; i++; }
+	// 四舍五入后刚好到 1000 时进位，避免出现 "1000 Kbps"。
+	if (v >= 999.5 && i < units.length - 1) { v /= 1000; i++; }
 	return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
+}
+
+function rateValue(iface, key) {
+	var v = iface[key];
+	return (v === undefined || v === null) ? '--' : formatRate(v);
 }
 
 function loadBadgeText(iface) {
 	if (iface.state !== 'UP' || iface.load_pct === undefined || iface.load_pct === null)
 		return '';
 	var text = iface.load_pct.toFixed(0) + '%';
-	if (iface.offloaded) text += ' · ' + _('offloaded');
+	if (iface.load_pressure) text += ' · ' + _('load pressure');
 	return text;
 }
 
@@ -503,12 +512,12 @@ return view.extend({
 			E('div', { 'class': 'mwan4-rate-box' }, [
 				E('div', { 'class': 'mwan4-rate-row' }, [
 					E('span', { 'class': 'mwan4-rate-pair mwan4-mono' }, [
-						E('span', { 'data-role': 'rate-rx' }, '\u2193 ' + (up ? formatRate(iface.rx_bps) : '--')),
+						E('span', { 'data-role': 'rate-rx' }, '\u2193 ' + rateValue(iface, 'rx_bps')),
 						E('span', { 'class': 'mwan4-rate-sep' }, '/'),
-						E('span', { 'data-role': 'rate-tx' }, '\u2191 ' + (up ? formatRate(iface.tx_bps) : '--'))
+						E('span', { 'data-role': 'rate-tx' }, '\u2191 ' + rateValue(iface, 'tx_bps'))
 					]),
 					E('span', {
-						'class': 'mwan4-load-tag ' + (iface.offloaded ? 'warn' : ''),
+						'class': 'mwan4-load-tag ' + (iface.load_pressure ? 'warn' : ''),
 						'data-role': 'load-badge',
 						'style': hasLoad ? '' : 'display: none'
 					}, loadBadgeText(iface))
@@ -600,13 +609,13 @@ return view.extend({
 		setText(pick(card, 'gw'), iface.gateway);
 		setText(pick(card, 'pw'), pwText(iface));
 
-		setText(pick(card, 'rate-rx'), '\u2193 ' + (up ? formatRate(iface.rx_bps) : '--'));
-		setText(pick(card, 'rate-tx'), '\u2191 ' + (up ? formatRate(iface.tx_bps) : '--'));
+		setText(pick(card, 'rate-rx'), '\u2193 ' + rateValue(iface, 'rx_bps'));
+		setText(pick(card, 'rate-tx'), '\u2191 ' + rateValue(iface, 'tx_bps'));
 
 		var loadBadge = pick(card, 'load-badge');
 		if (loadBadge) {
 			setText(loadBadge, loadBadgeText(iface));
-			setCls(loadBadge, 'mwan4-load-tag ' + (iface.offloaded ? 'warn' : ''));
+			setCls(loadBadge, 'mwan4-load-tag ' + (iface.load_pressure ? 'warn' : ''));
 			loadBadge.style.display = hasLoad ? '' : 'none';
 		}
 		var loadWrap = pick(card, 'load-wrap');
