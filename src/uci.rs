@@ -7,7 +7,7 @@
 
 use crate::config::{
     DaemonConfig, DnsServer, EcmpMode, InterfaceConfig, MultipathHashPolicy, PolicyConfig,
-    ProbeMode, WeightMode, XkcptunProxyType, XkcptunRole,
+    ProbeMode, WeightMode,
 };
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -726,134 +726,6 @@ impl UciDocument {
                         underlay_targets,
                         extra: Default::default(),
                     });
-                }
-                "xkcptun" => {
-                    let x = &mut cfg.xkcptun;
-                    if let Some(v) = sec.get_option("enabled") {
-                        x.enabled = parse_uci_bool(v)?;
-                    }
-                    if let Some(v) = sec.get_option("role") {
-                        x.role = match v {
-                            "client" => XkcptunRole::Client,
-                            "server" => XkcptunRole::Server,
-                            other => {
-                                return Err(format!(
-                                    "xkcptun.role: invalid '{other}' (expected client / server)"
-                                ));
-                            }
-                        };
-                    }
-                    if let Some(v) = sec.get_option("binary") {
-                        x.binary = if v.trim().is_empty() {
-                            None
-                        } else {
-                            Some(v.to_string())
-                        };
-                    }
-                    if let Some(v) = sec.get_option("config_path") {
-                        x.config_path = v.to_string();
-                    }
-                    if let Some(v) = sec.get_option("remote_addr") {
-                        x.remote_addr = v.to_string();
-                    }
-                    if let Some(v) = sec.get_option("remote_port") {
-                        x.remote_port = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.remote_port: invalid port '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("key") {
-                        x.key = v.to_string();
-                    }
-                    if let Some(v) = sec.get_option("listen_addr") {
-                        x.listen_addr = v.to_string();
-                    }
-                    if let Some(v) = sec.get_option("listen_port") {
-                        x.listen_port = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.listen_port: invalid port '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("mon_port") {
-                        x.mon_port = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.mon_port: invalid port '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("tunnel_name") {
-                        x.tunnel_name = v.to_string();
-                    }
-                    if let Some(v) = sec.get_option("proxy_type") {
-                        x.proxy_type = match v {
-                            "socks5" => XkcptunProxyType::Socks5,
-                            "forward" => XkcptunProxyType::Forward,
-                            "udp" => XkcptunProxyType::Udp,
-                            other => {
-                                return Err(format!(
-                                    "xkcptun.proxy_type: invalid '{other}' (expected socks5 / forward / udp)"
-                                ));
-                            }
-                        };
-                    }
-                    if let Some(v) = sec.get_option("target_addr") {
-                        x.target_addr = v.to_string();
-                    }
-                    if let Some(v) = sec.get_option("target_port") {
-                        x.target_port = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.target_port: invalid port '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("mode") {
-                        x.mode = v.to_string();
-                    }
-                    if let Some(v) = sec.get_option("mtu") {
-                        x.mtu = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.mtu: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("sndwnd") {
-                        x.sndwnd = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.sndwnd: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("rcvwnd") {
-                        x.rcvwnd = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.rcvwnd: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("datashard") {
-                        x.datashard = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.datashard: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("parityshard") {
-                        x.parityshard = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.parityshard: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("fec") {
-                        x.fec = parse_uci_bool(v)?;
-                    }
-                    if let Some(v) = sec.get_option("sockbuf") {
-                        x.sockbuf = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.sockbuf: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("keepalive") {
-                        x.keepalive = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.keepalive: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("syslog") {
-                        x.syslog = parse_uci_bool(v)?;
-                    }
-                    if let Some(v) = sec.get_option("log_level") {
-                        x.log_level = v
-                            .parse()
-                            .map_err(|_| format!("xkcptun.log_level: invalid number '{v}'"))?;
-                    }
-                    if let Some(v) = sec.get_option("restart_delay_secs") {
-                        x.restart_delay_secs = v.parse().map_err(|_| {
-                            format!("xkcptun.restart_delay_secs: invalid number '{v}'")
-                        })?;
-                    }
                 }
                 "policy" => {
                     let sec_label = sec.effective_name(idx);

@@ -50,7 +50,7 @@ LUCI_I18N_PKG_NAME = "luci-i18n-mwan4-zh-cn"
 PKG_VERSION = "1.0.4"
 # 注意：apk 对「同版本替换（1.0.0-r1 -> 1.0.0-r1）」**不会执行 post-install 钩子**，
 # 只有真正的版本升级才会跑（实机验证）。所以只要二进位/脚本有变，就必须递增 release。
-APK_RELEASE = "r3"
+APK_RELEASE = "r5"
 
 # 新生成金钥的位元数 / 可接受的最小位元数
 KEY_SIZE = 2048
@@ -406,37 +406,6 @@ def make_tar(entries: list[dict]) -> bytes:
 # ---------------------------------------------------------------------------
 
 POST_INSTALL_TEMPLATE = """#!/bin/sh
-# Add the optional xkcptun section to configs created before this feature.
-if [ -f /etc/config/mwan4 ] && command -v uci >/dev/null 2>&1; then
-    if ! uci -q get mwan4.xkcptun >/dev/null 2>&1; then
-        uci set mwan4.xkcptun=xkcptun
-        uci set mwan4.xkcptun.enabled=0
-        uci set mwan4.xkcptun.role=client
-        uci set mwan4.xkcptun.remote_addr=''
-        uci set mwan4.xkcptun.remote_port=9089
-        uci set mwan4.xkcptun.key=''
-        uci set mwan4.xkcptun.listen_addr=0.0.0.0
-        uci set mwan4.xkcptun.listen_port=1080
-        uci set mwan4.xkcptun.mon_port=9086
-        uci set mwan4.xkcptun.proxy_type=socks5
-        uci set mwan4.xkcptun.target_addr=''
-        uci set mwan4.xkcptun.target_port=0
-        uci set mwan4.xkcptun.mode=fast3
-        uci set mwan4.xkcptun.mtu=1350
-        uci set mwan4.xkcptun.sndwnd=1024
-        uci set mwan4.xkcptun.rcvwnd=1024
-        uci set mwan4.xkcptun.datashard=10
-        uci set mwan4.xkcptun.parityshard=3
-        uci set mwan4.xkcptun.fec=1
-        uci set mwan4.xkcptun.sockbuf=4194304
-        uci set mwan4.xkcptun.keepalive=10
-        uci set mwan4.xkcptun.syslog=0
-        uci set mwan4.xkcptun.log_level=2
-        uci set mwan4.xkcptun.restart_delay_secs=3
-        uci commit mwan4
-        logger -t mwan4 "added optional xkcptun UCI section (disabled)"
-    fi
-fi
 # 先验证原生 UCI 设定档，设定错误时留下明确日志，而不是等 daemon 退出触发 procd 重启回圈
 if [ -x /usr/bin/mwan4 ] && [ -f /etc/config/mwan4 ]; then
     /usr/bin/mwan4 --check-config /etc/config/mwan4 >/dev/null 2>&1 || \\
@@ -637,8 +606,7 @@ def build_lmo_bytes(po_path: str) -> bytes:
             return f.read()
 
 
-def build_luci_data_entries(menu_data: bytes, acl_data: bytes, view_data: bytes,
-                            xkcptun_view_data: bytes) -> list[dict]:
+def build_luci_data_entries(menu_data: bytes, acl_data: bytes, view_data: bytes) -> list[dict]:
     return [
         {"name": "usr", "is_dir": True},
         {"name": "usr/share", "is_dir": True},
@@ -654,7 +622,6 @@ def build_luci_data_entries(menu_data: bytes, acl_data: bytes, view_data: bytes,
         {"name": "www/luci-static/resources/view", "is_dir": True},
         {"name": "www/luci-static/resources/view/mwan4", "is_dir": True},
         {"name": "www/luci-static/resources/view/mwan4/overview.js", "data": view_data, "mode": 0o644},
-        {"name": "www/luci-static/resources/view/mwan4/xkcptun.js", "data": xkcptun_view_data, "mode": 0o644},
     ]
 
 
@@ -776,7 +743,6 @@ def main() -> int:
     menu_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "root", "usr", "share", "luci", "menu.d", "luci-app-mwan4.json")
     acl_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "root", "usr", "share", "rpcd", "acl.d", "luci-app-mwan4.json")
     view_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "htdocs", "luci-static", "resources", "view", "mwan4", "overview.js")
-    xkcptun_view_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "htdocs", "luci-static", "resources", "view", "mwan4", "xkcptun.js")
 
     # 翻译：由 .po 即时编译（见 build_lmo_bytes 的说明），确保出厂翻译不落后于来源。
     # 主 LuCI 包不安装它；只有独立的 luci-i18n-mwan4-zh-cn 包才会安装。
@@ -785,7 +751,7 @@ def main() -> int:
     )
     log(f"[+] Compiled translation: mwan4.zh-cn.lmo + mwan4.zh_Hans.lmo ({len(lmo_data)} bytes)")
 
-    luci_data_entries = build_luci_data_entries(menu_data, acl_data, view_data, xkcptun_view_data)
+    luci_data_entries = build_luci_data_entries(menu_data, acl_data, view_data)
     i18n_data_entries = build_luci_i18n_data_entries(lmo_data)
 
     # --- 3. 逐架构出包（每个架构各自带正确的 arch 与依赖） ---

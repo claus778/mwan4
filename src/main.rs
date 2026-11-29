@@ -11,7 +11,6 @@ mod lqe;
 mod netlink;
 mod prober;
 mod uci;
-mod xkcptun;
 
 use config::{
     DaemonConfig, DnsServer, EcmpMode, HashField, MultipathHashPolicy, ProbeMode, WeightMode,
@@ -1069,9 +1068,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dns_routes_retry_at: u64 = 0;
     let mut last_dns_signature: Option<Vec<DnsRoute>> = None;
     let mut last_resolv_written: Option<Vec<(std::net::Ipv4Addr, String)>> = None;
-
-    // 可选 xkcptun 隧道；关闭时任务只写一份 disabled 状态供 LuCI 显示。
-    let xkcptun_task = xkcptun::spawn_supervisor(config.xkcptun.clone());
 
     info!("mwan4 event loop running. Press Ctrl+C to terminate.");
 
@@ -2172,9 +2168,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-
-    // 终止子进程（kill_on_drop），避免 mwan4 停止后 xkcptun 继续后台运行。
-    xkcptun_task.abort();
 
     if kmod_present {
         if let Err(e) = kmod::disable_kernel_scheduler() {

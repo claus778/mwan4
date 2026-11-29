@@ -16,9 +16,6 @@
 				"/sys/class/net/*": [
 					"read",
 					"list"
-				],
-				"/tmp/xkcptun_status.json": [
-					"read"
 				]
 			},
 			"ubus": {

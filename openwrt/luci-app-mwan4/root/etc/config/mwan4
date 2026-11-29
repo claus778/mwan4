@@ -80,34 +80,3 @@ config interface 'wan2'
 
 # 策略分流：匹配来源（可选目的）的流量走指定 WAN，其余仍走 ECMP；目标 WAN DOWN 时规则自动移除。可有多个 config policy 段。
 # 例：#config policy 'guest' / list source '192.168.3.0/24' / list destination '10.0.0.0/8' / option interface 'wan2' / option priority '9000'
-
-# xkcptun 加速隧道（可选，预设关闭）：独立二进位（GPL-3.0）不随 mwan4 打包，
-# 需在 /usr/bin/xkcp_client、/usr/bin/xkcp_server 可用。守护进程生成 TOML、监管进程，
-# 并从 127.0.0.1:<mon_port>/json 采集实时状态；LuCI 有单独开关与监控页面。
-config xkcptun 'xkcptun'
-	option enabled '0'
-	# client = 路由器连 VPS；server = 本机作为 VPS 端
-	option role 'client'
-	option remote_addr ''
-	option remote_port '9089'
-	# 两端必须一致
-	option key ''
-	option listen_addr '0.0.0.0'
-	option listen_port '1080'
-	option mon_port '9086'
-	# client 本地入口：socks5 / forward / udp
-	option proxy_type 'socks5'
-	option target_addr ''
-	option target_port '0'
-	option mode 'fast3'
-	option mtu '1350'
-	option sndwnd '1024'
-	option rcvwnd '1024'
-	option datashard '10'
-	option parityshard '3'
-	option fec '1'
-	option sockbuf '4194304'
-	option keepalive '10'
-	option syslog '0'
-	option log_level '2'
-	option restart_delay_secs '3'
