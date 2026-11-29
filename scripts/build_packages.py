@@ -14,8 +14,8 @@
    OpenWrt 25+ 的 libc 包名就是 `libc`（provides `libc-any`）。
    注意：**不要**照 Alpine 写成 `so:libc.musl-<arch>.so.1` —— OpenWrt 没有这种
    provider，依赖会无法解析、安装直接失败。
-4. 翻译：LuCI 的 .lmo 一律在打包时由 zh_Hans .po 重新编译并安装到
-   /usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo。
+4. 翻译：主 LuCI 包只安装英文 msgid；单独生成 luci-i18n-mwan4-zh-cn APK，
+   由 zh-cn .po 即时编译，安装 mwan4.zh-cn.lmo（并兼容 zh_Hans）后才显示中文。
 """
 
 from __future__ import annotations
@@ -46,10 +46,11 @@ PUB_KEY_NAME = "mwan4.rsa.pub"
 
 PKG_NAME = "mwan4"
 LUCI_PKG_NAME = "luci-app-mwan4"
-PKG_VERSION = "1.0.3"
+LUCI_I18N_PKG_NAME = "luci-i18n-mwan4-zh-cn"
+PKG_VERSION = "1.0.4"
 # 注意：apk 对「同版本替换（1.0.0-r1 -> 1.0.0-r1）」**不会执行 post-install 钩子**，
 # 只有真正的版本升级才会跑（实机验证）。所以只要二进位/脚本有变，就必须递增 release。
-APK_RELEASE = "r1"
+APK_RELEASE = "r3"
 
 # 新生成金钥的位元数 / 可接受的最小位元数
 KEY_SIZE = 2048
@@ -405,6 +406,37 @@ def make_tar(entries: list[dict]) -> bytes:
 # ---------------------------------------------------------------------------
 
 POST_INSTALL_TEMPLATE = """#!/bin/sh
+# Add the optional xkcptun section to configs created before this feature.
+if [ -f /etc/config/mwan4 ] && command -v uci >/dev/null 2>&1; then
+    if ! uci -q get mwan4.xkcptun >/dev/null 2>&1; then
+        uci set mwan4.xkcptun=xkcptun
+        uci set mwan4.xkcptun.enabled=0
+        uci set mwan4.xkcptun.role=client
+        uci set mwan4.xkcptun.remote_addr=''
+        uci set mwan4.xkcptun.remote_port=9089
+        uci set mwan4.xkcptun.key=''
+        uci set mwan4.xkcptun.listen_addr=0.0.0.0
+        uci set mwan4.xkcptun.listen_port=1080
+        uci set mwan4.xkcptun.mon_port=9086
+        uci set mwan4.xkcptun.proxy_type=socks5
+        uci set mwan4.xkcptun.target_addr=''
+        uci set mwan4.xkcptun.target_port=0
+        uci set mwan4.xkcptun.mode=fast3
+        uci set mwan4.xkcptun.mtu=1350
+        uci set mwan4.xkcptun.sndwnd=1024
+        uci set mwan4.xkcptun.rcvwnd=1024
+        uci set mwan4.xkcptun.datashard=10
+        uci set mwan4.xkcptun.parityshard=3
+        uci set mwan4.xkcptun.fec=1
+        uci set mwan4.xkcptun.sockbuf=4194304
+        uci set mwan4.xkcptun.keepalive=10
+        uci set mwan4.xkcptun.syslog=0
+        uci set mwan4.xkcptun.log_level=2
+        uci set mwan4.xkcptun.restart_delay_secs=3
+        uci commit mwan4
+        logger -t mwan4 "added optional xkcptun UCI section (disabled)"
+    fi
+fi
 # 先验证原生 UCI 设定档，设定错误时留下明确日志，而不是等 daemon 退出触发 procd 重启回圈
 if [ -x /usr/bin/mwan4 ] && [ -f /etc/config/mwan4 ]; then
     /usr/bin/mwan4 --check-config /etc/config/mwan4 >/dev/null 2>&1 || \\
@@ -425,6 +457,19 @@ exit 0
 """
 
 LUCI_POST_INSTALL = """#!/bin/sh
+# This package is English-only. Older luci-app-mwan4 builds shipped the
+# Chinese .lmo themselves; remove those legacy files unless the dedicated
+# translation package is installed.
+if ! apk info -e luci-i18n-mwan4-zh-cn >/dev/null 2>&1; then
+    rm -f /usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo
+    rm -f /usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo
+fi
+/etc/init.d/rpcd restart
+/etc/init.d/uhttpd restart 2>/dev/null || true
+exit 0
+"""
+
+I18N_POST_INSTALL = """#!/bin/sh
 /etc/init.d/rpcd restart
 /etc/init.d/uhttpd restart 2>/dev/null || true
 exit 0
@@ -504,6 +549,13 @@ if [ -f /etc/mwan4/mwan4.json ]; then
 fi
 
 tar -xzf "$BUNDLE" -C /
+
+# The bundled LuCI app is English-only. Older bundles shipped the Chinese .lmo;
+# keep Chinese only when the dedicated i18n package is installed.
+if ! apk info -e luci-i18n-mwan4-zh-cn >/dev/null 2>&1; then
+    rm -f /usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo
+    rm -f /usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo
+fi
 
 # 还原使用者设定（存在才还原；全新安装则采用 bundle 内的预设值）
 if [ "$saved_uci" -eq 1 ]; then
@@ -586,8 +638,8 @@ def build_lmo_bytes(po_path: str) -> bytes:
 
 
 def build_luci_data_entries(menu_data: bytes, acl_data: bytes, view_data: bytes,
-                            lmo_data: bytes | None = None) -> list[dict]:
-    entries = [
+                            xkcptun_view_data: bytes) -> list[dict]:
+    return [
         {"name": "usr", "is_dir": True},
         {"name": "usr/share", "is_dir": True},
         {"name": "usr/share/luci", "is_dir": True},
@@ -602,17 +654,26 @@ def build_luci_data_entries(menu_data: bytes, acl_data: bytes, view_data: bytes,
         {"name": "www/luci-static/resources/view", "is_dir": True},
         {"name": "www/luci-static/resources/view/mwan4", "is_dir": True},
         {"name": "www/luci-static/resources/view/mwan4/overview.js", "data": view_data, "mode": 0o644},
+        {"name": "www/luci-static/resources/view/mwan4/xkcptun.js", "data": xkcptun_view_data, "mode": 0o644},
     ]
-    if lmo_data is not None:
-        # OpenWrt 25+ LuCI 简体中文标准语言码为 zh_Hans
-        entries += [
-            {"name": "usr/lib", "is_dir": True},
-            {"name": "usr/lib/lua", "is_dir": True},
-            {"name": "usr/lib/lua/luci", "is_dir": True},
-            {"name": "usr/lib/lua/luci/i18n", "is_dir": True},
-            {"name": "usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo", "data": lmo_data, "mode": 0o644},
-        ]
-    return entries
+
+
+def build_luci_i18n_data_entries(lmo_data: bytes) -> list[dict]:
+    """Chinese catalog only; the main app stays English until this is installed.
+
+    OpenWrt 25.12 / LuCI here selects the 'zh_cn' language and loads
+    mwan4.zh-cn.lmo.  The zh_Hans filename is a compatibility alias for other
+    LuCI versions; both files carry the same compiled catalog.
+    """
+    return [
+        {"name": "usr", "is_dir": True},
+        {"name": "usr/lib", "is_dir": True},
+        {"name": "usr/lib/lua", "is_dir": True},
+        {"name": "usr/lib/lua/luci", "is_dir": True},
+        {"name": "usr/lib/lua/luci/i18n", "is_dir": True},
+        {"name": "usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo", "data": lmo_data, "mode": 0o644},
+        {"name": "usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo", "data": lmo_data, "mode": 0o644},
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -715,14 +776,17 @@ def main() -> int:
     menu_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "root", "usr", "share", "luci", "menu.d", "luci-app-mwan4.json")
     acl_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "root", "usr", "share", "rpcd", "acl.d", "luci-app-mwan4.json")
     view_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "htdocs", "luci-static", "resources", "view", "mwan4", "overview.js")
+    xkcptun_view_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "htdocs", "luci-static", "resources", "view", "mwan4", "xkcptun.js")
 
     # 翻译：由 .po 即时编译（见 build_lmo_bytes 的说明），确保出厂翻译不落后于来源。
+    # 主 LuCI 包不安装它；只有独立的 luci-i18n-mwan4-zh-cn 包才会安装。
     lmo_data = build_lmo_bytes(
-        os.path.join(ROOT_DIR, "openwrt", "luci-app-mwan4", "po", "zh_Hans", "mwan4.po")
+        os.path.join(ROOT_DIR, "openwrt", "luci-app-mwan4", "po", "zh-cn", "mwan4.po")
     )
-    log(f"[+] Compiled translation: mwan4.zh_Hans.lmo ({len(lmo_data)} bytes)")
+    log(f"[+] Compiled translation: mwan4.zh-cn.lmo + mwan4.zh_Hans.lmo ({len(lmo_data)} bytes)")
 
-    luci_data_entries = build_luci_data_entries(menu_data, acl_data, view_data, lmo_data)
+    luci_data_entries = build_luci_data_entries(menu_data, acl_data, view_data, xkcptun_view_data)
+    i18n_data_entries = build_luci_i18n_data_entries(lmo_data)
 
     # --- 3. 逐架构出包（每个架构各自带正确的 arch 与依赖） ---
     archs = resolve_archs(args.arch)
@@ -766,12 +830,26 @@ def main() -> int:
         pkgname=LUCI_PKG_NAME,
         pkgver=luci_apk_ver,
         arch="noarch",
-        desc="LuCI support for MWAN4 multi-WAN failover & balancing",
+        desc="LuCI support for MWAN4 multi-WAN failover & balancing (English UI)",
         data_entries=luci_data_entries,
         private_key=private_key,
         post_install=LUCI_POST_INSTALL,
         depends=[PKG_NAME, "luci-base"],
     )
+
+    # --- 4b. luci-i18n-mwan4-zh-cn（可选中文语言包） ---
+    create_exact_apk_package(
+        output_path=os.path.join(PKG_DIR, f"{LUCI_I18N_PKG_NAME}_{luci_apk_ver}_noarch.apk"),
+        pkgname=LUCI_I18N_PKG_NAME,
+        pkgver=luci_apk_ver,
+        arch="noarch",
+        desc="Chinese (Simplified) translation for luci-app-mwan4",
+        data_entries=i18n_data_entries,
+        private_key=private_key,
+        post_install=I18N_POST_INSTALL,
+        depends=[LUCI_PKG_NAME, "luci-base"],
+    )
+    log(f"[+] Created i18n package: {LUCI_I18N_PKG_NAME}_{luci_apk_ver}_noarch.apk")
 
     # --- 5. 一键安装脚本 ---
     install_sh_path = os.path.join(OUTPUT_DIR, "install.sh")

@@ -2,7 +2,7 @@ msgid ""
 msgstr "Content-Type: text/plain; charset=UTF-8\n"
 "Project-Id-Version: luci-app-mwan4 1.0.0\n"
 "Language-Team: Simplified Chinese\n"
-"Language: zh_Hans\n"
+"Language: zh_CN\n"
 "MIME-Version: 1.0\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
@@ -300,3 +300,210 @@ msgstr "游戏流量组黏性"
 
 msgid "Flow Affinity Hold Time (s)"
 msgstr "流量黏性保持时间（秒）"
+
+msgid "Bandwidth Aggregation (multi-flow)"
+msgstr "带宽叠加（多连接）"
+
+msgid "Aggregates concurrent connections across healthy WANs. A single TCP connection still uses one WAN; set max_mbps on every member for capacity-proportional weights."
+msgstr "跨健康 WAN 聚合多条并发连接；单条 TCP 连接仍受限于单条 WAN。为每条成员填写 max_mbps 以按容量比例分配。"
+
+msgid "Aggregate Downlink"
+msgstr "聚合下行"
+
+msgid "Aggregate Uplink"
+msgstr "聚合上行"
+
+msgid "Downlink capacity used for capacity-proportional aggregation."
+msgstr "用于按容量比例聚合的下行带宽。"
+
+msgid "Starting"
+msgstr "启动中"
+
+msgid "Restarting"
+msgstr "重启中"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "No active tunnels."
+msgstr "无活动隧道。"
+
+msgid "Tunnel"
+msgstr "隧道"
+
+msgid "Type"
+msgstr "类型"
+
+msgid "Local Port"
+msgstr "本地端口"
+
+msgid "Target"
+msgstr "目标"
+
+msgid "Mode"
+msgstr "模式"
+
+msgid "FEC"
+msgstr "前向纠错"
+
+msgid "Active / Total"
+msgstr "活动 / 总数"
+
+msgid "In / Out"
+msgstr "入 / 出"
+
+msgid "RX / TX"
+msgstr "收 / 发"
+
+msgid "No xkcptun status yet. Start mwan4 with xkcptun enabled."
+msgstr "尚无 xkcptun 状态。请启用 xkcptun 并启动 mwan4。"
+
+msgid "xkcptun Acceleration"
+msgstr "xkcptun 加速"
+
+msgid "Status stale"
+msgstr "状态已过期"
+
+msgid "State"
+msgstr "状态"
+
+msgid "Uptime"
+msgstr "运行时间"
+
+msgid "Restarts"
+msgstr "重启次数"
+
+msgid "Listen"
+msgstr "监听"
+
+msgid "Remote"
+msgstr "远端"
+
+msgid "Active Connections"
+msgstr "活动连接"
+
+msgid "Total In / Out"
+msgstr "总入 / 总出"
+
+msgid "RX / TX Rate"
+msgstr "收 / 发速率"
+
+msgid "Last error"
+msgstr "最近错误"
+
+msgid "xkcptun Tunnel"
+msgstr "xkcptun 隧道"
+
+msgid "Enable xkcptun"
+msgstr "启用 xkcptun"
+
+msgid "Starts the xkcptun client/server and supervises it. Requires /usr/bin/xkcp_client or /usr/bin/xkcp_server."
+msgstr "启动并监管 xkcptun 客户端/服务端。需要 /usr/bin/xkcp_client 或 /usr/bin/xkcp_server。"
+
+msgid "Role"
+msgstr "角色"
+
+msgid "Client (router -> VPS)"
+msgstr "客户端（路由器 → VPS）"
+
+msgid "Server (VPS)"
+msgstr "服务端（VPS）"
+
+msgid "Remote Server Address"
+msgstr "远端服务器地址"
+
+msgid "Remote Server Port"
+msgstr "远端服务器端口"
+
+msgid "Pre-shared Key"
+msgstr "预共享密钥"
+
+msgid "Must match on both ends."
+msgstr "两端必须一致。"
+
+msgid "Client: local SOCKS5/forward entry. Server: KCP UDP bind address."
+msgstr "客户端：本地 SOCKS5/转发入口。服务端：KCP UDP 监听地址。"
+
+msgid "Listen Port"
+msgstr "监听端口"
+
+msgid "Monitor Port"
+msgstr "监控端口"
+
+msgid "Loopback-only JSON status port used by this page."
+msgstr "仅监听回环的 JSON 状态端口，供本页面读取。"
+
+msgid "Client Tunnel Type"
+msgstr "客户端隧道类型"
+
+msgid "SOCKS5 proxy"
+msgstr "SOCKS5 代理"
+
+msgid "TCP forward"
+msgstr "TCP 转发"
+
+msgid "UDP forward"
+msgstr "UDP 转发"
+
+msgid "Target Address"
+msgstr "目标地址"
+
+msgid "Used by TCP/UDP forward; leave empty for SOCKS5."
+msgstr "TCP/UDP 转发使用；SOCKS5 留空。"
+
+msgid "Target Port"
+msgstr "目标端口"
+
+msgid "Required for TCP/UDP forward; 0 for SOCKS5."
+msgstr "TCP/UDP 转发必填；SOCKS5 填 0。"
+
+msgid "KCP Mode"
+msgstr "KCP 模式"
+
+msgid "MTU"
+msgstr "MTU"
+
+msgid "Send Window"
+msgstr "发送窗口"
+
+msgid "Receive Window"
+msgstr "接收窗口"
+
+msgid "FEC Data Shards"
+msgstr "FEC 数据分片"
+
+msgid "FEC Parity Shards"
+msgstr "FEC 校验分片"
+
+msgid "Enable FEC"
+msgstr "启用 FEC"
+
+msgid "Socket Buffer (bytes)"
+msgstr "Socket 缓冲区（字节）"
+
+msgid "Keepalive (s)"
+msgstr "保活（秒）"
+
+msgid "Restart Delay (s)"
+msgstr "重启延迟（秒）"
+
+msgid "Write to syslog"
+msgstr "写入 syslog"
+
+msgid "Log Level"
+msgstr "日志级别"
+
+msgid "Binary Path"
+msgstr "二进位路径"
+
+msgid "auto by role"
+msgstr "按角色自动选择"
+
+msgid "Generated TOML Path"
+msgstr "生成的 TOML 路径"
+
+msgid "xkcptun configuration saved; mwan4 will restart the tunnel."
+msgstr "xkcptun 配置已保存；mwan4 将重启隧道。"

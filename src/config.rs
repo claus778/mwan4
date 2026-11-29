@@ -305,6 +305,309 @@ fn default_probe_targets() -> Vec<SocketAddr> {
     ]
 }
 
+/// xkcptun 运行角色：路由器通常作为 client 连到 VPS 上的 server。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum XkcptunRole {
+    #[default]
+    Client,
+    Server,
+}
+
+impl XkcptunRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Server => "server",
+        }
+    }
+}
+
+/// 客户端本地入口类型：socks5 代理 / 固定 TCP 转发 / UDP 转发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum XkcptunProxyType {
+    #[default]
+    Socks5,
+    Forward,
+    Udp,
+}
+
+impl XkcptunProxyType {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Forward => "forward",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+/// xkcptun 加速隧道配置（预设关闭）。
+///
+/// xkcptun 本体是 GPL-3.0 的独立二进位，不随 mwan4 打包；守护进程只负责生成 TOML、
+/// 监管 `xkcp_client`/`xkcp_server`，并从其 loopback 监控端口读取实时状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XkcptunConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub role: XkcptunRole,
+    /// 可执行文件路径；留空时按 role 自动选择 `/usr/bin/xkcp_client` 或 `/usr/bin/xkcp_server`。
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// 守护进程生成的 TOML 路径。
+    #[serde(default = "default_xkcptun_config_path")]
+    pub config_path: String,
+    /// 客户端连接的 xkcptun 服务端地址（域名或 IP）。
+    #[serde(default)]
+    pub remote_addr: String,
+    #[serde(default = "default_xkcptun_remote_port")]
+    pub remote_port: u16,
+    /// 两端一致的预共享密钥。
+    #[serde(default)]
+    pub key: String,
+    /// 监听地址：客户端为本地 SOCKS5/转发入口；服务端为 KCP UDP 监听地址。
+    #[serde(default = "default_xkcptun_listen_addr")]
+    pub listen_addr: String,
+    #[serde(default = "default_xkcptun_listen_port")]
+    pub listen_port: u16,
+    /// 仅监听 127.0.0.1 的 JSON 监控端口。
+    #[serde(default = "default_xkcptun_mon_port")]
+    pub mon_port: u16,
+    /// 客户端 tunnel 名称（仅用于监控显示）。
+    #[serde(default = "default_xkcptun_tunnel_name")]
+    pub tunnel_name: String,
+    #[serde(default)]
+    pub proxy_type: XkcptunProxyType,
+    #[serde(default)]
+    pub target_addr: String,
+    #[serde(default)]
+    pub target_port: u16,
+    /// KCP 模式：fast3 / fast2 / fast / normal / manual。
+    #[serde(default = "default_xkcptun_mode")]
+    pub mode: String,
+    #[serde(default = "default_xkcptun_mtu")]
+    pub mtu: u32,
+    #[serde(default = "default_xkcptun_sndwnd")]
+    pub sndwnd: u32,
+    #[serde(default = "default_xkcptun_rcvwnd")]
+    pub rcvwnd: u32,
+    #[serde(default = "default_xkcptun_datashard")]
+    pub datashard: u32,
+    #[serde(default = "default_xkcptun_parityshard")]
+    pub parityshard: u32,
+    #[serde(default = "default_xkcptun_fec")]
+    pub fec: bool,
+    #[serde(default = "default_xkcptun_sockbuf")]
+    pub sockbuf: u32,
+    #[serde(default = "default_xkcptun_keepalive")]
+    pub keepalive: u32,
+    #[serde(default)]
+    pub syslog: bool,
+    #[serde(default = "default_xkcptun_log_level")]
+    pub log_level: u8,
+    #[serde(default = "default_xkcptun_restart_delay")]
+    pub restart_delay_secs: u64,
+    /// 未知栏位（以 `_` 开头者视为注解）。
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+fn default_xkcptun_config_path() -> String {
+    "/var/etc/xkcptun.toml".to_string()
+}
+
+fn default_xkcptun_remote_port() -> u16 {
+    9089
+}
+
+fn default_xkcptun_listen_addr() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_xkcptun_listen_port() -> u16 {
+    1080
+}
+
+fn default_xkcptun_mon_port() -> u16 {
+    9086
+}
+
+fn default_xkcptun_tunnel_name() -> String {
+    "mwan4".to_string()
+}
+
+fn default_xkcptun_mode() -> String {
+    "fast3".to_string()
+}
+
+fn default_xkcptun_mtu() -> u32 {
+    1350
+}
+
+fn default_xkcptun_sndwnd() -> u32 {
+    1024
+}
+
+fn default_xkcptun_rcvwnd() -> u32 {
+    1024
+}
+
+fn default_xkcptun_datashard() -> u32 {
+    10
+}
+
+fn default_xkcptun_parityshard() -> u32 {
+    3
+}
+
+fn default_xkcptun_fec() -> bool {
+    true
+}
+
+fn default_xkcptun_sockbuf() -> u32 {
+    4 * 1024 * 1024
+}
+
+fn default_xkcptun_keepalive() -> u32 {
+    10
+}
+
+fn default_xkcptun_log_level() -> u8 {
+    2
+}
+
+fn default_xkcptun_restart_delay() -> u64 {
+    3
+}
+
+impl Default for XkcptunConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            role: XkcptunRole::Client,
+            binary: None,
+            config_path: default_xkcptun_config_path(),
+            remote_addr: String::new(),
+            remote_port: default_xkcptun_remote_port(),
+            key: String::new(),
+            listen_addr: default_xkcptun_listen_addr(),
+            listen_port: default_xkcptun_listen_port(),
+            mon_port: default_xkcptun_mon_port(),
+            tunnel_name: default_xkcptun_tunnel_name(),
+            proxy_type: XkcptunProxyType::Socks5,
+            target_addr: String::new(),
+            target_port: 0,
+            mode: default_xkcptun_mode(),
+            mtu: default_xkcptun_mtu(),
+            sndwnd: default_xkcptun_sndwnd(),
+            rcvwnd: default_xkcptun_rcvwnd(),
+            datashard: default_xkcptun_datashard(),
+            parityshard: default_xkcptun_parityshard(),
+            fec: default_xkcptun_fec(),
+            sockbuf: default_xkcptun_sockbuf(),
+            keepalive: default_xkcptun_keepalive(),
+            syslog: false,
+            log_level: default_xkcptun_log_level(),
+            restart_delay_secs: default_xkcptun_restart_delay(),
+            extra: Default::default(),
+        }
+    }
+}
+
+impl XkcptunConfig {
+    /// 按角色选择默认二进位；`binary` 有值（非空白）时优先。
+    pub fn binary_path(&self) -> String {
+        self.binary
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or(match self.role {
+                XkcptunRole::Client => "/usr/bin/xkcp_client",
+                XkcptunRole::Server => "/usr/bin/xkcp_server",
+            })
+            .to_string()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.config_path.trim().is_empty() {
+            return Err("xkcptun.config_path must not be empty".into());
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.key.trim().is_empty() {
+            return Err("xkcptun.key must not be empty when enabled".into());
+        }
+        if self.listen_addr.trim().is_empty() {
+            return Err("xkcptun.listen_addr must not be empty".into());
+        }
+        if self.listen_port == 0 {
+            return Err("xkcptun.listen_port must be within 1 ~ 65535".into());
+        }
+        if self.mon_port == 0 {
+            return Err("xkcptun.mon_port must be within 1 ~ 65535".into());
+        }
+        if self.mon_port == self.listen_port {
+            return Err("xkcptun.mon_port must differ from listen_port".into());
+        }
+        if !matches!(
+            self.mode.as_str(),
+            "fast3" | "fast2" | "fast" | "normal" | "manual"
+        ) {
+            return Err(format!(
+                "xkcptun.mode '{}' is invalid (fast3 / fast2 / fast / normal / manual)",
+                self.mode
+            ));
+        }
+        if !(576..=9000).contains(&self.mtu) {
+            return Err("xkcptun.mtu must be within 576 ~ 9000".into());
+        }
+        if self.sndwnd == 0 || self.rcvwnd == 0 {
+            return Err("xkcptun.sndwnd / rcvwnd must be greater than 0".into());
+        }
+        if !(1..=64).contains(&self.datashard) {
+            return Err("xkcptun.datashard must be within 1 ~ 64".into());
+        }
+        if self.parityshard > 64 {
+            return Err("xkcptun.parityshard must be within 0 ~ 64".into());
+        }
+        if !(65_536..=64 * 1024 * 1024).contains(&self.sockbuf) {
+            return Err("xkcptun.sockbuf must be within 65536 ~ 67108864".into());
+        }
+        if !(1..=3600).contains(&self.keepalive) {
+            return Err("xkcptun.keepalive must be within 1 ~ 3600".into());
+        }
+        if self.log_level > 7 {
+            return Err("xkcptun.log_level must be within 0 ~ 7".into());
+        }
+        if !(1..=300).contains(&self.restart_delay_secs) {
+            return Err("xkcptun.restart_delay_secs must be within 1 ~ 300".into());
+        }
+        if self.role == XkcptunRole::Client {
+            if self.remote_addr.trim().is_empty() {
+                return Err("xkcptun.remote_addr must not be empty for client role".into());
+            }
+            if self.remote_port == 0 {
+                return Err("xkcptun.remote_port must be within 1 ~ 65535".into());
+            }
+            if matches!(
+                self.proxy_type,
+                XkcptunProxyType::Forward | XkcptunProxyType::Udp
+            ) {
+                if self.target_addr.trim().is_empty() {
+                    return Err("xkcptun.target_addr is required for forward/udp".into());
+                }
+                if self.target_port == 0 {
+                    return Err("xkcptun.target_port is required for forward/udp".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
     /// 探测周期（毫秒），规范要求 500ms
@@ -381,8 +684,10 @@ pub struct DaemonConfig {
     /// 实测内核预设的 L3 会让同一目的 IP、只差来源埠的 24 条连线 100% 走同一条 WAN；`fib_multipath_hash_fields` 可写入但被内核忽略，有效开关是 policy。
     #[serde(default = "default_multipath_hash_policy")]
     pub multipath_hash_policy: Option<MultipathHashPolicy>,
-    /// 内核态分流模块（kmod-mwan4-sched）总开关（预设 true）：模块已加载时由内核按实时利用率接管新流选路。
-    /// 设为 false 即完全退回原生 ECMP（`policies` 仍可用）；模块仍加载时会主动清空其调度表，避免残留 mark。
+    /// 内核态分流模块（kmod-mwan4-sched）总开关（预设 false）：默认完全使用原生 ECMP；
+    /// 只有显式开启且模块版本足够新时才由内核按实时利用率接管新流选路。
+    /// 预设关闭的原因：v1.3.0 的 fwmark/游戏黏性会在 UDP 游戏流、NAT 打洞和权重切换时改派
+    /// 既有连接的中途封包，造成游戏掉线/重连；实测见 `/proc/net/mwan4_sched` 的 sticky_hits。
     #[serde(default = "default_kmod_enabled")]
     pub kmod_enabled: bool,
     /// 内核分流模块的延迟快车道（预设 false）：把 ICMP/DNS/NTP/SSH 这类单流小流量固定到最低 RTT 线路。
@@ -400,6 +705,9 @@ pub struct DaemonConfig {
     /// 静默超过该时间后自动过期。
     #[serde(default = "default_game_affinity_ttl_secs")]
     pub game_affinity_ttl_secs: u32,
+    /// 可选 xkcptun 加速隧道（预设关闭）；守护进程生成 TOML 并监管 xkcp_client/xkcp_server。
+    #[serde(default)]
+    pub xkcptun: XkcptunConfig,
     /// ECMP 权重模式：`static`（预设）或 `quality`（依 LQE 品质动态调整）
     #[serde(default)]
     pub weight_mode: WeightMode,
@@ -530,9 +838,9 @@ fn default_multipath_hash_policy() -> Option<MultipathHashPolicy> {
     Some(MultipathHashPolicy::L4)
 }
 
-/// 预设启用：模块存在即由内核接管首包选路（关掉需要显式 `kmod_enabled: false`）。
+/// 预设关闭：原生 ECMP 已足够稳定；kmod 的 per-flow fwmark 在 UDP 游戏/NAT 场景会断流。
 fn default_kmod_enabled() -> bool {
-    true
+    false
 }
 
 /// 预设启用：游戏主机的新流黏在同一 WAN，避免游戏 NAT 端点每局漂移。
@@ -594,6 +902,7 @@ impl Default for DaemonConfig {
             latency_fastlane: false,
             game_affinity: default_game_affinity(),
             game_affinity_ttl_secs: default_game_affinity_ttl_secs(),
+            xkcptun: XkcptunConfig::default(),
             weight_mode: WeightMode::default(),
             dynamic_weight_interval_ms: default_dynamic_weight_interval_ms(),
             dynamic_weight_min_ratio: default_dynamic_weight_min_ratio(),
@@ -666,6 +975,7 @@ impl DaemonConfig {
         if self.interfaces.is_empty() {
             return Err("At least one WAN interface must be configured".into());
         }
+        // xkcptun 是可选隧道：配置错误只让该隧道进入 error 状态，不能拖垮整个多 WAN 守护进程。
         // 每张 WAN 会占用一个探针 slot（独立表＋oif 规则），slot 数有上限
         if self.interfaces.len() > crate::netlink::route::PROBE_SLOT_MAX as usize {
             return Err(format!(
@@ -1373,31 +1683,45 @@ mod tests {
     #[test]
     fn test_kernel_scheduler_config_defaults() {
         let cfg = DaemonConfig::default();
-        assert!(cfg.kmod_enabled);
+        assert!(!cfg.kmod_enabled);
         assert!(!cfg.latency_fastlane);
         assert!(cfg.game_affinity);
         assert_eq!(cfg.game_affinity_ttl_secs, 300);
 
-        // 旧设定档没有这些栏位：必须保持「内核调度启用、快车道关闭、游戏黏性开启」。
+        // 旧设定档没有这些栏位：必须保持「内核调度关闭、快车道关闭、游戏黏性开启」。
         let old: DaemonConfig =
             serde_json::from_str(r#"{"interfaces":[{"name":"wan1"}]}"#).unwrap();
-        assert!(old.kmod_enabled);
+        assert!(!old.kmod_enabled);
         assert!(!old.latency_fastlane);
         assert!(old.game_affinity);
         assert_eq!(old.game_affinity_ttl_secs, 300);
         assert!(old.validate().is_ok());
 
         let explicit: DaemonConfig = serde_json::from_str(
-            r#"{"kmod_enabled":false,"latency_fastlane":true,
+            r#"{"kmod_enabled":true,"latency_fastlane":true,
                 "game_affinity":false,"game_affinity_ttl_secs":120,
                 "interfaces":[{"name":"wan1"}]}"#,
         )
         .unwrap();
-        assert!(!explicit.kmod_enabled);
+        assert!(explicit.kmod_enabled);
         assert!(explicit.latency_fastlane);
         assert!(!explicit.game_affinity);
         assert_eq!(explicit.game_affinity_ttl_secs, 120);
         assert!(explicit.validate().is_ok());
+    }
+
+    #[test]
+    fn test_xkcptun_validation_is_advisory() {
+        let cfg = DaemonConfig {
+            xkcptun: XkcptunConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 隧道配置缺 key/remote：mwan4 本体必须照常启动，只有 xkcptun 自身进入 error。
+        assert!(cfg.xkcptun.validate().is_err());
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

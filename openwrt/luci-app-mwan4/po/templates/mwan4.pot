@@ -294,3 +294,210 @@ msgstr ""
 
 msgid "Flow Affinity Hold Time (s)"
 msgstr ""
+
+msgid "Bandwidth Aggregation (multi-flow)"
+msgstr ""
+
+msgid "Aggregates concurrent connections across healthy WANs. A single TCP connection still uses one WAN; set max_mbps on every member for capacity-proportional weights."
+msgstr ""
+
+msgid "Aggregate Downlink"
+msgstr ""
+
+msgid "Aggregate Uplink"
+msgstr ""
+
+msgid "Downlink capacity used for capacity-proportional aggregation."
+msgstr ""
+
+msgid "Starting"
+msgstr ""
+
+msgid "Restarting"
+msgstr ""
+
+msgid "Error"
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "No active tunnels."
+msgstr ""
+
+msgid "Tunnel"
+msgstr ""
+
+msgid "Type"
+msgstr ""
+
+msgid "Local Port"
+msgstr ""
+
+msgid "Target"
+msgstr ""
+
+msgid "Mode"
+msgstr ""
+
+msgid "FEC"
+msgstr ""
+
+msgid "Active / Total"
+msgstr ""
+
+msgid "In / Out"
+msgstr ""
+
+msgid "RX / TX"
+msgstr ""
+
+msgid "No xkcptun status yet. Start mwan4 with xkcptun enabled."
+msgstr ""
+
+msgid "xkcptun Acceleration"
+msgstr ""
+
+msgid "Status stale"
+msgstr ""
+
+msgid "State"
+msgstr ""
+
+msgid "Uptime"
+msgstr ""
+
+msgid "Restarts"
+msgstr ""
+
+msgid "Listen"
+msgstr ""
+
+msgid "Remote"
+msgstr ""
+
+msgid "Active Connections"
+msgstr ""
+
+msgid "Total In / Out"
+msgstr ""
+
+msgid "RX / TX Rate"
+msgstr ""
+
+msgid "Last error"
+msgstr ""
+
+msgid "xkcptun Tunnel"
+msgstr ""
+
+msgid "Enable xkcptun"
+msgstr ""
+
+msgid "Starts the xkcptun client/server and supervises it. Requires /usr/bin/xkcp_client or /usr/bin/xkcp_server."
+msgstr ""
+
+msgid "Role"
+msgstr ""
+
+msgid "Client (router -> VPS)"
+msgstr ""
+
+msgid "Server (VPS)"
+msgstr ""
+
+msgid "Remote Server Address"
+msgstr ""
+
+msgid "Remote Server Port"
+msgstr ""
+
+msgid "Pre-shared Key"
+msgstr ""
+
+msgid "Must match on both ends."
+msgstr ""
+
+msgid "Client: local SOCKS5/forward entry. Server: KCP UDP bind address."
+msgstr ""
+
+msgid "Listen Port"
+msgstr ""
+
+msgid "Monitor Port"
+msgstr ""
+
+msgid "Loopback-only JSON status port used by this page."
+msgstr ""
+
+msgid "Client Tunnel Type"
+msgstr ""
+
+msgid "SOCKS5 proxy"
+msgstr ""
+
+msgid "TCP forward"
+msgstr ""
+
+msgid "UDP forward"
+msgstr ""
+
+msgid "Target Address"
+msgstr ""
+
+msgid "Used by TCP/UDP forward; leave empty for SOCKS5."
+msgstr ""
+
+msgid "Target Port"
+msgstr ""
+
+msgid "Required for TCP/UDP forward; 0 for SOCKS5."
+msgstr ""
+
+msgid "KCP Mode"
+msgstr ""
+
+msgid "MTU"
+msgstr ""
+
+msgid "Send Window"
+msgstr ""
+
+msgid "Receive Window"
+msgstr ""
+
+msgid "FEC Data Shards"
+msgstr ""
+
+msgid "FEC Parity Shards"
+msgstr ""
+
+msgid "Enable FEC"
+msgstr ""
+
+msgid "Socket Buffer (bytes)"
+msgstr ""
+
+msgid "Keepalive (s)"
+msgstr ""
+
+msgid "Restart Delay (s)"
+msgstr ""
+
+msgid "Write to syslog"
+msgstr ""
+
+msgid "Log Level"
+msgstr ""
+
+msgid "Binary Path"
+msgstr ""
+
+msgid "auto by role"
+msgstr ""
+
+msgid "Generated TOML Path"
+msgstr ""
+
+msgid "xkcptun configuration saved; mwan4 will restart the tunnel."
+msgstr ""

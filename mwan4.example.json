@@ -29,8 +29,8 @@
   "resilient_unbalanced_timer_secs": 60,
   "_ecmp_mode_comment": "standard / auto / resilient；预设 auto（OpenWrt 25+ / Linux 6.12+ 240 弹性桶，30 秒空闲迁移 + 60 秒失衡强平衡）",
   "_multipath_hash_policy_comment": "l3 / l4 / inner；预设 l4（按连线分散）。l3 会让同一个目的 IP 的连线全挤一条 WAN；null = 不写入内核",
-  "_kmod_enabled_comment": "内核分流模块（kmod-mwan4-sched）总开关；false = 完全退回原生 ECMP（模块仍加载也不会接管选路）",
-  "kmod_enabled": true,
+  "_kmod_enabled_comment": "实验性内核分流模块（kmod-mwan4-sched）总开关；预设 false，保持原生 ECMP。per-flow fwmark 对 UDP 游戏/NAT 打洞会断流，不建议开启",
+  "kmod_enabled": false,
   "_latency_fastlane_comment": "内核快车道（ICMP/DNS/NTP/SSH → 最低 RTT，不含 SIP/STUN）；预设 false，避免拆散多流应用的信令/发现流",
   "latency_fastlane": false,
   "_game_affinity_comment": "游戏流量组黏性：游戏 UDP 新流建立主机 anchor，所有游戏 UDP 流（含多服务器）固定同一 WAN；每个游戏目的 IP 的 TCP/UDP 新流也走同一 WAN。普通浏览/下载到其他目的不受影响；预设 true",
@@ -62,6 +62,32 @@
       "interface": "wan2"
     }
   ],
+  "_xkcptun_comment": "可选 xkcptun 加速隧道；需先安装 /usr/bin/xkcp_client 与 /usr/bin/xkcp_server（GPL-3.0 独立包），预设关闭",
+  "xkcptun": {
+    "enabled": false,
+    "role": "client",
+    "remote_addr": "vps.example.com",
+    "remote_port": 9089,
+    "key": "change-me",
+    "listen_addr": "0.0.0.0",
+    "listen_port": 1080,
+    "mon_port": 9086,
+    "proxy_type": "socks5",
+    "target_addr": "",
+    "target_port": 0,
+    "mode": "fast3",
+    "mtu": 1350,
+    "sndwnd": 1024,
+    "rcvwnd": 1024,
+    "datashard": 10,
+    "parityshard": 3,
+    "fec": true,
+    "sockbuf": 4194304,
+    "keepalive": 10,
+    "syslog": false,
+    "log_level": 2,
+    "restart_delay_secs": 3
+  },
   "interfaces": [
     {
       "name": "wan1",

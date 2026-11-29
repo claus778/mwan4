@@ -128,11 +128,11 @@ jobs:
       - name: Python syntax check
         run: python -m py_compile scripts/build_packages.py scripts/po2lmo.py
 
-      - name: Compile zh_Hans translation
+      - name: Compile zh-cn translation
         run: |
           python scripts/po2lmo.py \
-            openwrt/luci-app-mwan4/po/zh_Hans/mwan4.po /tmp/mwan4.zh_Hans.lmo
-          test -s /tmp/mwan4.zh_Hans.lmo
+            openwrt/luci-app-mwan4/po/zh-cn/mwan4.po /tmp/mwan4.zh-cn.lmo
+          test -s /tmp/mwan4.zh-cn.lmo
 
       - name: Packaging smoke test (dummy binary)
         run: |
@@ -155,9 +155,22 @@ jobs:
           assert marker != -1
           with tarfile.open(fileobj=io.BytesIO(data[marker:]), mode="r:gz") as dt:
               names = dt.getnames()
+              assert not any("mwan4.zh-cn.lmo" in n or "mwan4.zh_Hans.lmo" in n for n in names)
+
+          i18n_apk = sorted(glob.glob("dist/packages/luci-i18n-mwan4-zh-cn_*_noarch.apk"))[-1]
+          with open(i18n_apk, "rb") as f:
+              data = f.read()
+          marker = data.find(b"\x1f\x8b\x08", data.find(b"\x1f\x8b\x08", 1) + 1)
+          assert marker != -1
+          with tarfile.open(fileobj=io.BytesIO(data[marker:]), mode="r:gz") as dt:
+              names = dt.getnames()
+              assert "usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo" in names
               assert "usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo" in names
-              assert "usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo" not in names
-          print("OK", apk, luci_apk)
+
+          with tarfile.open("dist/mwan4-x86_64-bundle.tar.gz", "r:gz") as bt:
+              bundle_names = bt.getnames()
+              assert not any("mwan4.zh-cn.lmo" in n or "mwan4.zh_Hans.lmo" in n for n in bundle_names)
+          print("OK", apk, luci_apk, i18n_apk)
           PY
 
   # ── 真实核心 netns 整合测试（advisory）────────────────────────────────

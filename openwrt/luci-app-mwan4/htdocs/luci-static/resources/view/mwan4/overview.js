@@ -423,12 +423,12 @@ return view.extend({
 					])
 				]),
 				E('div', { 'class': 'mwan4-tile' }, [
-					E('span', { 'class': 'mwan4-tile-key' }, _('Downlink')),
+					E('span', { 'class': 'mwan4-tile-key' }, _('Aggregate Downlink')),
 					E('span', { 'class': 'mwan4-tile-val mwan4-mono', 'data-role': 'agg-rx' },
 						'\u2193 ' + formatRate(ws.rx))
 				]),
 				E('div', { 'class': 'mwan4-tile' }, [
-					E('span', { 'class': 'mwan4-tile-key' }, _('Uplink')),
+					E('span', { 'class': 'mwan4-tile-key' }, _('Aggregate Uplink')),
 					E('span', { 'class': 'mwan4-tile-val mwan4-mono', 'data-role': 'agg-tx' },
 						'\u2191 ' + formatRate(ws.tx))
 				]),
@@ -1259,9 +1259,10 @@ return view.extend({
 		o = s.taboption('basic', form.ListValue, 'weight_mode', _('Weight Mode'));
 		o.value('static', _('Static'));
 		o.value('quality', _('Quality-aware'));
-		o.value('aggregate', _('Smart Aggregate'));
+		o.value('aggregate', _('Bandwidth Aggregation (multi-flow)'));
 		o.default = 'static';
 		o.rmempty = false;
+		o.description = _('Aggregates concurrent connections across healthy WANs. A single TCP connection still uses one WAN; set max_mbps on every member for capacity-proportional weights.');
 
 		o = s.taboption('basic', form.Value, 'check_interval_ms', _('Probe Interval (ms)'));
 		o.datatype = 'uinteger';
@@ -1434,6 +1435,7 @@ return view.extend({
 		o = s.option(form.Value, 'max_mbps', _('Bandwidth (Mbps)'));
 		o.datatype = 'ufloat';
 		o.editable = true;
+		o.description = _('Downlink capacity used for capacity-proportional aggregation.');
 
 		o = s.option(form.Value, 'up_mbps', _('Uplink (Mbps)'));
 		o.datatype = 'ufloat';

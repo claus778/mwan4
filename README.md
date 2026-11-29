@@ -25,8 +25,9 @@
   - **不打断高速测速的 FIB 更新**：成员权重变更仅通过 `RTM_NEWNEXTHOP` 更新弹性桶而不重复重写路由表项，避免触发 `nf_flow_table` / 硬件 Flow Offload 缓存失效。
   - **余量感知聚合分流（`weight_mode: "aggregate"`）**：综合各 WAN 剩余空闲带宽与 RTT/丢包动态调整权重，并在多连接场景（多线程下载、P2P、视频分段）持续把新流导向最空闲的健康线路；支持非整数倍带宽精确比例化（如 `300M:200M` → `3:2`）。
   - **L4 哈希分流（默认 `multipath_hash_policy: "l4"`）**：按五元组打散同一目的 IP 的多条连接，并每 30 秒自检修复被外部脚本改回 L3 的内核参数。
-  - **可选内核态首包调度（`kmod-mwan4-sched`，需 v1.3.0+）**：加载模块后由内核按实时利用率/权重为新流选出口（`kmod_enabled: false` 可完全退回原生 ECMP）。既有连接永不改派——故障切换只清离开线路的 conntrack，避免「换出口不换 NAT 源 IP」造成的断流；`latency_fastlane`（默认关闭）才会把 ICMP/DNS/NTP/SSH 固定到最低 RTT 线路（不含 SIP/STUN，防止拆散多流应用的打洞）。旧版模块会被守护进程拒绝并回退 ECMP。
-  - **游戏流量组黏性（`game_affinity`，默认开启）**：同一 LAN 主机出现游戏类 UDP 新流（目的端口不属于 `53/80/123/443`）后，建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。每个被游戏 UDP 流使用过的目的 IP 另存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。普通浏览/下载/QUIC 到其他目的完全不受影响；只影响新流，既有连接不会被改派。
+  - **实验性内核态首包调度（`kmod-mwan4-sched`，默认关闭）**：只有显式设置 `kmod_enabled: true` 且模块版本 ≥ v1.3.0 时才加载；模块用 per-flow fwmark 接管新流。**不建议日常启用**：v1.3.0 的 `ct->mark`/`skb->mark` 与 `game_affinity` 会在 UDP 游戏流、NAT 打洞和权重变动中途改派封包，实测会游戏掉线/重连（`/proc/net/mwan4_sched` 的 `sticky_hits` 持续增长即中招）。默认走原生 ECMP；`latency_fastlane` 同样默认关闭。
+  - **游戏流量组黏性（`game_affinity`，实验性）**：仅在显式启用 `kmod_enabled` 时生效（kmod 默认关闭），同一 LAN 主机出现游戏类 UDP 新流（目的端口不属于 `53/80/123/443`）后建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。该机制会把整组 UDP 流钉在一条可能拥塞/高延迟的 WAN 上，游戏场景建议保持关闭。
+- **xkcptun 加速隧道（可选）**：守护进程监管 `xkcp_client`/`xkcp_server`，LuCI 提供独立开关与实时监控页；支持 SOCKS5 / TCP 转发 / UDP 转发三种本地入口，自动生成 TOML，进程退出按延迟自动重启。xkcptun 二进位（GPL-3.0）独立安装，不随 mwan4 打包。
 - **高可靠健康探测（LQE）**
   - 支持 **TCP SYN** 与 **UDP DNS（RFC 1035）** 双模探测，使用 `SO_BINDTODEVICE` + 每 WAN 独立探针路由表，与主表解耦。
   - 滑动窗口 + EWMA RTT/Jitter + 迟滞防震荡与降级机制（高丢包线路自动移出 ECMP，恢复后自动回归）。
@@ -136,9 +137,9 @@ mwan4 uci export-json                            # 导出为 JSON
 | `resilient_idle_timer_secs` | `30` | 弹性桶空闲迁移时间（秒，`1..3600`） |
 | `resilient_unbalanced_timer_secs` | `60` | 弹性桶失衡强制迁移时间（秒，`0..3600`，`0` 关闭） |
 | `multipath_hash_policy` | `l4` | `l4`（按连接分流，含 Linux 6.12+ `fields` 掩码 55）/ `l3` / `inner` |
-| `kmod_enabled` | `true` | 内核分流模块（`kmod-mwan4-sched`）总开关；`false` = 完全退回原生 ECMP |
+| `kmod_enabled` | `false` | 实验性内核分流模块（`kmod-mwan4-sched`）总开关；默认关闭，保持原生 ECMP |
 | `latency_fastlane` | `false` | 内核快车道：ICMP/DNS/NTP/SSH 固定最低 RTT 线路（不含 SIP/STUN） |
-| `game_affinity` | `true` | 游戏流量组黏性：主机 UDP anchor + 目的 IP pin；普通浏览/下载到其他目的不受影响 |
+| `game_affinity` | `true` | 游戏流量组黏性（仅 `kmod_enabled=true` 时生效）；实验性，建议关闭 |
 | `game_affinity_ttl_secs` | `300` | anchor/pin 静默过期时间（秒，`30..3600`），由活动刷新 |
 | `weight_mode` | `static` | `static`（静态/按 `max_mbps`）/ `quality`（品质动态）/ `aggregate`（余量感知聚合分流） |
 | `load_aware` | `false` | 过载分流开关（开启时每条 WAN 需填 `max_mbps`） |
@@ -147,6 +148,68 @@ mwan4 uci export-json                            # 导出为 JSON
 | `dns_servers` | `[]` | 每 WAN 专属上游 DNS（支持 `IP` 或 `IP:Port`），自动绑定 `/32` 出口路由 |
 | `gateway6` | `null` | 可选 IPv6 网关；配置后同步下发 IPv6 ECMP 路由 |
 | `underlay_targets` | `[]` | 隧道 WAN 对端 IP，自动维护防自环 `/32`（守护进程通过 Netlink 自动探测 VXLAN 对端） |
+
+---
+
+## xkcptun 加速隧道（可选）
+
+mwan4 已集成 xkcptun 的控制面：LuCI 菜单 **网络 → MWAN4 → xkcptun Acceleration**，或直接编辑 `/etc/config/mwan4` 的 `config xkcptun 'xkcptun'`。守护进程负责：
+
+- 按 UCI/JSON 生成 `/var/etc/xkcptun.toml`（0600，含预共享密钥）；
+- 以 `-f` 前台模式启动 `xkcp_client` 或 `xkcp_server`，退出后自动重启；
+- 轮询 xkcptun 仅监听回环的 JSON 监控端口，把状态写入 `/tmp/xkcptun_status.json` 供 LuCI 显示。
+
+### 安装 xkcptun 本体
+
+xkcptun 是 GPL-3.0 的独立二进位，**不随 mwan4 APK 打包**。把 `xkcp_client`、`xkcp_server`、`xkcp_spy` 放到 `/usr/bin/`：
+
+```sh
+# 路由器 / VPS 均需安装；下面以 aarch64 软路由为例
+install -m 0755 xkcp_client xkcp_server xkcp_spy /usr/bin/
+```
+
+可从 [xkcptun 源码](https://github.com/liudf0716/xkcptun) 交叉编译，或在有该包的 OpenWrt feed 中安装。缺失时监控页会显示 `binary not found`，其它 mwan4 功能不受影响。
+
+### 典型用法
+
+VPS（server）：
+
+```uci
+config xkcptun 'xkcptun'
+	option enabled '1'
+	option role 'server'
+	option key 'change-me'
+	option listen_addr '0.0.0.0'
+	option listen_port '9089'
+	option mon_port '9087'
+	option mode 'fast3'
+	option fec '1'
+	option datashard '10'
+	option parityshard '3'
+```
+
+路由器（client，SOCKS5 入口）：
+
+```uci
+config xkcptun 'xkcptun'
+	option enabled '1'
+	option role 'client'
+	option remote_addr 'your-vps.example.com'
+	option remote_port '9089'
+	option key 'change-me'
+	option listen_addr '0.0.0.0'
+	option listen_port '1080'
+	option mon_port '9086'
+	option proxy_type 'socks5'
+	option mode 'fast3'
+	option fec '1'
+	option datashard '10'
+	option parityshard '3'
+```
+
+保存后重启 mwan4（或点 LuCI 的 Save & Apply）。SOCKS5 入口为 `<路由器 LAN IP>:1080`；也可把 `proxy_type` 改为 `forward`/`udp` 并填写 `target_addr`/`target_port`。两端 `key`、`mode`、`fec`、`datashard`、`parityshard` 必须一致。xkcptun 是隧道而非全局 VPN：要透明接管全部流量，需要额外的代理/重定向规则；mwan4 本次只提供隧道与监控，不自动改防火墙。
+
+监控页显示进程状态、PID/运行时间/重启次数、监听与远端地址、累计收发、实时速率，以及 xkcptun 自带的每个 tunnel/session 统计。
 
 ---
 
@@ -175,7 +238,7 @@ python3 scripts/build_packages.py --list-archs
 python3 scripts/build_packages.py
 ```
 
-产物输出至 `dist/packages/`（OpenWrt 25+ `.apk` 与自动编译的 LuCI `zh_Hans.lmo` 中文翻译）及 `dist/install.sh`。
+产物输出至 `dist/packages/`：`mwan4` 守护进程、英文 `luci-app-mwan4`、可选中文 `luci-i18n-mwan4-zh-cn` 语言包（安装后才显示中文），以及 `dist/install.sh`。
 
 ### 测试
 
@@ -197,7 +260,7 @@ unshare -Urn sh -c 'MWAN4_NETNS_TEST=1 cargo test --offline -- --ignored netns -
 3. **IPv6 分流**：未填写 `gateway6` 时 MWAN4 不接管 IPv6 路由；IPv6 Conntrack 不按 NAT 源 IP 清理。
 4. **`rp_filter` 建议**：多 WAN（尤其是使用策略分流或共用探针目标时）建议设为 loose 模式：`sysctl -w net.ipv4.conf.all.rp_filter=2`。
 5. **保留路由资源（请勿他用）**：路由表与规则优先级 `10000..10063`（探针）、`9000..9063`（策略分流）、路由协议标记 `proto 77`（`0x4D`），主表专属 metric `42760`（探针 `/32`）、`42761`（underlay `/32`）、`42762`（DNS `/32`）。
-6. **游戏流量组黏性（需 kmod v1.3.0+）**：以 LAN 主机的一条「游戏类 UDP 新流」（目的端口不在 `53/80/123/443`）为触发，建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。每个被游戏 UDP 流使用过的目的 IP 存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。普通 TCP 浏览/下载、QUIC、DNS 到其他目的仍按流分摊，不会整机固定。**既有连接绝不改派**——升级或切换后请重启一次游戏（或等待旧 conntrack 超时），让新流全部落到同一 WAN。UDP P2P / 视频也可能触发 anchor（只影响其 UDP 游戏类流，TCP 不受影响）；不需要时可关闭 `game_affinity`。
+6. **游戏流量组黏性（实验性，需显式 `kmod_enabled=true`）**：以 LAN 主机的一条「游戏类 UDP 新流」（目的端口不在 `53/80/123/443`）为触发，建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。每个被游戏 UDP 流使用过的目的 IP 存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。**该机制会把一组 UDP 游戏流钉在单条 WAN 上**；若该线拥塞、丢包或 NAT 端点变化，表现为游戏掉线/重连。2026-11 起 `kmod_enabled` 默认 `false`，原生 ECMP 不会整组钉线；游戏/语音异常时请确认 `/etc/config/mwan4` 的 `kmod_enabled` 为 `0`（或直接删除 kmod 模块）后再重启服务。
 
 ---
 

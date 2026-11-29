@@ -1,6 +1,6 @@
 [package]
 name = "mwan4"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 # edition 2024 需要 rustc >= 1.85；明确宣告让旧工具链（例如 OpenWrt SDK 内建的
 # rustc）在建置阶段就报错，而不是吐出难以理解的语法错误。
@@ -12,7 +12,7 @@ description = "Ultra-lightweight, high-performance Multi-WAN failover & health m
 repository = "https://github.com/mwan4/mwan4"
 
 [dependencies]
-tokio = { version = "1.40", default-features = false, features = ["rt", "net", "time", "macros", "signal", "sync"] }
+tokio = { version = "1.40", default-features = false, features = ["rt", "net", "time", "macros", "signal", "sync", "process", "io-util"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 libc = "0.2"

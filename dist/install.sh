@@ -73,6 +73,13 @@ fi
 
 tar -xzf "$BUNDLE" -C /
 
+# The bundled LuCI app is English-only. Older bundles shipped the Chinese .lmo;
+# keep Chinese only when the dedicated i18n package is installed.
+if ! apk info -e luci-i18n-mwan4-zh-cn >/dev/null 2>&1; then
+    rm -f /usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo
+    rm -f /usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo
+fi
+
 # 还原使用者设定（存在才还原；全新安装则采用 bundle 内的预设值）
 if [ "$saved_uci" -eq 1 ]; then
     cp -p "$BACKUP_DIR/config.mwan4" /etc/config/mwan4
@@ -83,11 +90,10 @@ fi
 
 chmod +x /usr/bin/mwan4 /etc/init.d/mwan4
 
-# /etc/init.d/mwan4 实际读取 /etc/config/mwan4 并生成 /var/etc/mwan4.json（启动时会自动 --check-config）；
-# 若存在独立的 /etc/mwan4/mwan4.json，仅做友好提示而不阻断 UCI 模式的安装。
-if [ -f /etc/mwan4/mwan4.json ]; then
-    /usr/bin/mwan4 --check-config /etc/mwan4/mwan4.json >/dev/null 2>&1 || \
-        echo "Warning: standalone /etc/mwan4/mwan4.json failed validation (UCI /etc/config/mwan4 will still be validated by init.d)" >&2
+# init.d 直接通过原生 UCI 解析器读取 /etc/config/mwan4（启动时自动 --check-config）。
+if [ -f /etc/config/mwan4 ]; then
+    /usr/bin/mwan4 --check-config /etc/config/mwan4 >/dev/null 2>&1 || \
+        echo "Warning: /etc/config/mwan4 failed --check-config" >&2
 fi
 
 /etc/init.d/mwan4 enable
