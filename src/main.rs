@@ -750,12 +750,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = route_mgr.sweep_fwmark_rules() {
         warn!("Failed to sweep stale fwmark rules on startup: {e}");
     }
-    let kmod_present = kmod::is_available();
-    if kmod_present {
-        info!(
-            "Detected kernel scheduler module ({}): per-flow fwmark scheduling enabled",
-            kmod::PROC_PATH
-        );
+    // 模块是否启用由用户决定：kmod_enabled=false 时即使 .ko 已加载也只用原生 ECMP。
+    // 另外必须核对模块版本：v1.0.0 会擅自改派既有连接（见 kmod::MIN_KERNEL_VERSION）。
+    let kmod_available = kmod::is_available();
+    let kmod_version = if kmod_available {
+        kmod::loaded_version()
+    } else {
+        None
+    };
+    let kmod_version_ok = kmod_version.is_some_and(|v| v >= kmod::MIN_KERNEL_VERSION);
+    let kmod_affinity_ok = kmod_version.is_some_and(|v| v >= kmod::GAME_AFFINITY_MIN_VERSION);
+    let kmod_present = kmod_available && config.kmod_enabled && kmod_version_ok;
+    // 游戏流量黏性需 v1.3.0+；旧模块的整机固定行为会被直接下发关闭值。
+    let kmod_game_affinity = kmod_present && config.game_affinity && kmod_affinity_ok;
+    if kmod_available {
+        if !kmod_version_ok {
+            match kmod_version {
+                Some((major, minor, patch)) => error!(
+                    "Kernel scheduler module v{major}.{minor}.{patch} is older than the required \
+                     v{}.{}.{}: it re-homes established flows, leaving their conntrack NAT binding \
+                     on the old WAN. Update kmod-mwan4-sched; using native ECMP meanwhile",
+                    kmod::MIN_KERNEL_VERSION.0,
+                    kmod::MIN_KERNEL_VERSION.1,
+                    kmod::MIN_KERNEL_VERSION.2
+                ),
+                None => error!(
+                    "Cannot read the version from {}; using native ECMP \
+                     (update kmod-mwan4-sched if this persists)",
+                    kmod::PROC_PATH
+                ),
+            }
+            if let Err(e) = kmod::disable_kernel_scheduler() {
+                warn!("Failed to disable the older kernel scheduler: {e}");
+            }
+        } else if !config.kmod_enabled {
+            info!("Kernel scheduler module detected but kmod_enabled=false: using native ECMP");
+            if let Err(e) = kmod::disable_kernel_scheduler() {
+                warn!("Failed to clear stale kernel scheduler state: {e}");
+            }
+        } else if let Some((major, minor, patch)) = kmod_version {
+            info!(
+                "Detected kernel scheduler module v{major}.{minor}.{patch} ({}): \
+                 per-flow fwmark scheduling enabled",
+                kmod::PROC_PATH
+            );
+            if config.game_affinity && !kmod_affinity_ok {
+                warn!(
+                    "game_affinity requires kmod-mwan4-sched v{}.{}.{}+ (loaded v{major}.{minor}.{patch}); \
+                     new game flows will still be balanced per-flow until the module is updated",
+                    kmod::GAME_AFFINITY_MIN_VERSION.0,
+                    kmod::GAME_AFFINITY_MIN_VERSION.1,
+                    kmod::GAME_AFFINITY_MIN_VERSION.2
+                );
+            }
+        }
     }
     // 只用于「问内核路径」的查询 socket，与 worker 的写入 socket 分开。
     let mut query_mgr = match RouteManager::new(config.route_priority, config.ecmp_mode) {
@@ -980,6 +1028,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // None = 尚未下发过任何路由，避免开机第一次探测就删掉别人（netifd）的预设路由。
     let mut last_active_ifindexes: Option<Vec<u32>> = None;
     let mut last_active_slots: Vec<bool> = vec![false; monitors.len()];
+    // 内核调度表里上一次的成员集合（up_primary，含降级线）：离开的成员必须先清 conntrack。
+    let mut last_kmod_members: Vec<bool> = vec![false; monitors.len()];
     // v6 更新入队失败时暂存重试，否则 need_apply 变回 false 后会永久丢失。
     let mut v6_pending: Option<Vec<ActiveWanRouteV6>> = None;
     let mut probe_paths_dirty = true;
@@ -1394,6 +1444,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let is_active = |slot: usize, m: &WanMonitor| {
                     up_primary(m) && (!m.lqe.is_degraded() || degrade_fallback_slot == Some(slot))
                 };
+
+                // 内核调度表里「仍持有既有连接」的成员：只要网卡还是 Up 就不能撤表——撤表会让
+                // 它的既有连接失去出口。是否接新流由 is_active 单独控制（ineligible），所以
+                // 降级线与非主用备用线都留在表里，只是不再分到新流。
+                let kmod_attached = |m: &WanMonitor| m.lqe.state == LinkState::Up && m.ifindex != 0;
 
                 let stats_now = Instant::now();
                 sample_all_interface_rates(&mut monitors, stats_now);
@@ -1867,15 +1922,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // 若加载了内核态精细分流模块（kmod-mwan4-sched），同步 fwmark 规则与活跃 WAN 调度表。
+                // 若加载了内核态精细分流模块（kmod-mwan4-sched），同步 fwmark 规则与调度表。
+                //
+                // ⚠️ 成员集合用 kmod_attached（所有 Up 线，含降级/备用）而不是 is_active：
+                // kmod 的既有连接靠 ct->mark 黏在原 WAN，而 conntrack 的 SNAT 绑定不会随
+                // mark 改变；若「降级/非主用」就把 WAN 从内核表里删掉，既有连接会被迫改走
+                // 别的出口、带着旧 WAN 源 IP 出门（上游丢包 / 回包黑洞）。这类线只标记
+                // ineligible（内核跳过新流），只有真正 DOWN / ifindex 消失才撤表，且撤表前
+                // 先清该 WAN 的 conntrack。
                 if kmod_present {
                     if tick_count % PROBE_PATH_REFRESH_TICKS == 0 {
                         fwmark_dirty = true;
                     }
+
+                    let kmod_members: Vec<bool> = monitors.iter().map(kmod_attached).collect();
+                    if config.flush_conntrack_on_switch {
+                        let leaving: Vec<(usize, bool)> =
+                            leaving_members(&last_kmod_members, &kmod_members)
+                                .into_iter()
+                                .map(|slot| (slot, false))
+                                .collect();
+                        if !leaving.is_empty() {
+                            // 先于 SetFwmarkRules 入队：worker 依序执行，先删 conntrack 再撤规则。
+                            flush_conntrack(
+                                &mut monitors,
+                                leaving,
+                                &netlink_tx,
+                                Instant::now(),
+                                conntrack_flush_min_interval,
+                            );
+                        }
+                    }
+                    last_kmod_members.clone_from(&kmod_members);
+
                     let fwmark_wanted: Vec<FwmarkRule> = monitors
                         .iter()
                         .enumerate()
-                        .filter(|(slot, m)| is_active(*slot, m))
+                        .filter(|(slot, _)| kmod_members[*slot])
                         .map(|(slot, m)| FwmarkRule {
                             ifname: m.ifname.clone(),
                             table: PROBE_TABLE_BASE + slot as u32,
@@ -1910,7 +1993,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let kmod_wans: Vec<kmod::KmodWanSpec> = monitors
                             .iter()
                             .enumerate()
-                            .filter(|(slot, m)| is_active(*slot, m))
+                            .filter(|(slot, _)| kmod_members[*slot])
                             .map(|(slot, m)| kmod::KmodWanSpec {
                                 name: m.ifname.clone(),
                                 ifindex: m.ifindex,
@@ -1930,22 +2013,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .map(|ms| (ms * 1000.0).round() as u32)
                                     .unwrap_or(0),
                                 loss_pm: (m.lqe.loss_rate() * 1000.0).round() as u32,
-                                degraded: m.lqe.is_degraded(),
+                                ineligible: !is_active(slot, m),
                             })
                             .collect();
+                        // 选择算法与 weight_mode 解耦：weight_mode 只决定「权重」，不是
+                        // 「全押最低 RTT」。内核 BALANCED 分数本身已含丢包/严重 RTT 惩罚，
+                        // 再叠加 utilization 与权重；对 quality/aggregate 也照常分摊。
                         let kmod_mode = if kmod_wans.len() >= 2 {
-                            match config.weight_mode {
-                                WeightMode::Quality => kmod::KMOD_MODE_LATENCY,
-                                WeightMode::Static | WeightMode::Aggregate => {
-                                    kmod::KMOD_MODE_BALANCED
-                                }
-                            }
+                            kmod::KMOD_MODE_BALANCED
                         } else {
                             kmod::KMOD_MODE_OFF
                         };
-                        let payload = kmod::format_payload(kmod_mode, true, &kmod_wans);
+                        let fastlane = config.latency_fastlane;
+                        let affinity_ttl = config.game_affinity_ttl_secs;
+                        let payload = kmod::format_payload(
+                            kmod_mode,
+                            fastlane,
+                            kmod_game_affinity,
+                            affinity_ttl,
+                            &kmod_wans,
+                        );
                         if last_kmod_payload.as_deref() != Some(payload.as_str()) {
-                            match kmod::sync_kernel_scheduler(kmod_mode, true, &kmod_wans) {
+                            match kmod::sync_kernel_scheduler(
+                                kmod_mode,
+                                fastlane,
+                                kmod_game_affinity,
+                                affinity_ttl,
+                                &kmod_wans,
+                            ) {
                                 Ok(()) => {
                                     last_kmod_payload = Some(payload);
                                 }
@@ -2214,19 +2309,19 @@ fn refresh_dynamic_link_params(
 
     for m in monitors.iter_mut() {
         if m.configured_gateway.is_none() {
-            let new_gw = if m.ifindex == 0 {
-                None
-            } else if crate::netlink::util::is_interface_point_to_point(&m.ifname) {
-                None
-            } else if let Some(ref map) = ext_gws {
-                match map.get(&m.ifindex).copied() {
-                    Some(gw) => Some(gw),
-                    None if !interface_oper_usable(&m.ifname) => None,
-                    None => m.gateway,
-                }
-            } else {
-                m.gateway
-            };
+            let new_gw =
+                if m.ifindex == 0 || crate::netlink::util::is_interface_point_to_point(&m.ifname) {
+                    // 设备不存在，或 PPPoE/WireGuard 这类点对点链路：不需要网关。
+                    None
+                } else if let Some(map) = &ext_gws {
+                    match map.get(&m.ifindex).copied() {
+                        Some(gw) => Some(gw),
+                        None if !interface_oper_usable(&m.ifname) => None,
+                        None => m.gateway,
+                    }
+                } else {
+                    m.gateway
+                };
             if new_gw != m.gateway {
                 if let Some(gw) = new_gw {
                     info!(
@@ -2319,6 +2414,18 @@ fn build_dns_upstreams(monitors: &[WanMonitor]) -> Vec<dns::DnsUpstreamWan> {
         .collect();
     out.sort_by_key(|u| (u.degraded, u.metric, u.slot));
     out
+}
+
+/// 上一次在内核调度表里、这一次已离开的 WAN 槽位。
+///
+/// 这些 WAN 的既有连接必须在内核撤掉它们的 fwmark 规则前清掉：conntrack 的 SNAT
+/// 绑定不会随路由改派，留着会让包带旧 WAN 源 IP 从新出口出去（上游丢包 / 回包黑洞）。
+fn leaving_members(prev: &[bool], cur: &[bool]) -> Vec<usize> {
+    prev.iter()
+        .enumerate()
+        .filter(|(slot, was)| **was && !cur.get(*slot).copied().unwrap_or(false))
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 /// `last_conntrack_flush` / `flushed_while_down` 必须等真正入队成功才置位：被限流跳过的线若已置位，整段 DOWN 都不会再清。
@@ -3546,6 +3653,23 @@ mod tests {
             Ok(_) => panic!("应送出 FlushConntrack，实际送出了其他指令"),
             Err(err) => panic!("应送出 FlushConntrack，实际没有送出指令：{err}"),
         }
+    }
+
+    /// 内核调度表成员变化：只有「离开」的槽位需要先清 conntrack；新增成员、
+    /// 以及仍在表内（只是降级）的成员都不动。
+    #[test]
+    fn test_leaving_members_only_reports_departures() {
+        assert!(leaving_members(&[false, false], &[true, false]).is_empty());
+        assert_eq!(
+            leaving_members(&[true, true, false], &[true, false, false]),
+            vec![1]
+        );
+        assert_eq!(leaving_members(&[true, false], &[false, false]), vec![0]);
+        assert!(leaving_members(&[], &[true]).is_empty());
+        // cur 变短时，原本在表里的槽位仍算离开。
+        assert_eq!(leaving_members(&[true, true], &[true]), vec![1]);
+        // 全部离开。
+        assert_eq!(leaving_members(&[true, true], &[false, false]), vec![0, 1]);
     }
 
     /// FIX-7 回归：被最小间隔限流跳过的 flush-on-down 候选不得被标记成「本次 DOWN 已清过」。

@@ -8,16 +8,33 @@
  *   - A 200ms workqueue samples true NIC RX/TX byte counters via dev_get_stats()
  *     (100% accurate even when Software/Hardware Flow Offload is enabled) and
  *     computes smoothed per-WAN utilization in permille (integer math only).
- *   - A single NF_INET_PRE_ROUTING hook intercepts IP_CT_NEW outbound flows
- *     (skipping WAN ingress, LAN/private/multicast destinations, and already
- *     marked packets) and picks the optimal WAN using:
- *       1) Latency-sensitive fast lane (ICMP/DNS/SSH/NTP/VoIP -> lowest RTT)
+ *   - A single NF_INET_PRE_ROUTING hook runs *after* nat dstnat (-100), so
+ *     DNAT'ed hairpin/port-forward traffic is judged by its final destination,
+ *     and intercepts IP_CT_NEW outbound flows (skipping WAN ingress,
+ *     LAN/private/multicast destinations, and already marked packets) and
+ *     picks the optimal WAN using:
+ *       1) Optional latency fast lane (ICMP/DNS/NTP/SSH -> lowest RTT), off by
+ *          default; signalling/discovery flows of multi-flow applications
+ *          (SIP, STUN) are deliberately never steered here.
  *       2) Hybrid Least-Utilization + Weighted Flow-Burst Deficit (guarantees
  *          exact proportional spreading even when N concurrent flows start
  *          simultaneously before byte counters move)
- *   - The chosen fwmark is stored in ct->mark and skb->mark; subsequent packets
- *     of the flow reuse ct->mark (and can enter Flow Offload), while dead-WAN
- *     marks are automatically cleared on failover.
+ *   - Optional game-flow affinity (on by default from the daemon): a new UDP
+ *     flow from a LAN host, with a public destination and a port outside the
+ *     bulk/service set {53, 80, 123, 443}, creates a per-host anchor WAN and a
+ *     per-destination pin. All further game-like UDP flows of that host
+ *     (including to other game servers) use the anchor WAN; TCP/UDP flows to
+ *     each pinned destination use the same WAN. Traffic to other destinations
+ *     (browsing, downloads, QUIC/DNS) keeps normal per-flow balancing. Anchors
+ *     and pins are refreshed by activity and expire after a configurable TTL.
+ *   - The chosen fwmark is stored in ct->mark and skb->mark. Established flows
+ *     NEVER migrate: rewriting ct->mark would move the packets to another WAN
+ *     while the conntrack SNAT binding (and therefore the source address) stays
+ *     on the old one, so the upstream drops them. Failover is userspace's job:
+ *     it must flush the leaving WAN's conntrack before dropping it from this
+ *     table. A WAN that is still up but currently not selected (degraded, or a
+ *     non-primary backup) stays here and keeps owning its established flows,
+ *     but is marked ineligible so no new flow is steered to it.
  */
 
 #include <linux/atomic.h>
@@ -46,11 +63,15 @@
 #include <net/net_namespace.h>
 #include <net/netfilter/nf_conntrack.h>
 
-#define MWAN4_SCHED_VERSION	"1.0.0"
+#define MWAN4_SCHED_VERSION	"1.3.0"
 #define MWAN4_MAX_WANS		16
 #define MWAN4_SAMPLE_MS		200
 #define MWAN4_DEFAULT_MASK	0x00FF0000U
 #define MWAN4_CMD_MAX_LEN	4096
+#define MWAN4_AFFINITY_MAX	128
+#define MWAN4_AFFINITY_TTL	300
+#define MWAN4_AFFINITY_TTL_MIN	30
+#define MWAN4_AFFINITY_TTL_MAX	3600
 
 enum mwan4_sched_mode {
 	MWAN4_MODE_OFF = 0,
@@ -68,7 +89,7 @@ struct mwan4_wan {
 	u64 up_bps_cap;     /* 0 = unknown */
 	u32 rtt_us;         /* From mwan4 LQE */
 	u32 loss_pm;        /* Packet loss in permille (0..1000) */
-	u8 degraded;
+	u8 ineligible;      /* 1 = owns established flows but gets no new ones (degraded / not primary) */
 
 	/* Updated by 200ms workqueue, read locklessly in NF hook */
 	u64 last_rx_bytes;
@@ -88,6 +109,8 @@ struct mwan4_sched_cfg {
 	u32 mode;
 	u32 mark_mask;
 	u32 latency_fastlane; /* 1 = steer ICMP/DNS/SSH/NTP/VoIP to lowest-RTT WAN */
+	u32 game_affinity;    /* 1 = keep game flow groups on one WAN */
+	u32 game_affinity_ttl_secs;
 	u32 wan_count;
 	u32 min_rtt_us;
 	struct mwan4_wan wans[MWAN4_MAX_WANS];
@@ -99,7 +122,6 @@ static struct delayed_work g_sample_work;
 static struct proc_dir_entry *g_proc_entry;
 static atomic64_t g_stat_new_flows = ATOMIC64_INIT(0);
 static atomic64_t g_stat_sticky_hits = ATOMIC64_INIT(0);
-static atomic64_t g_stat_failover_reselects = ATOMIC64_INIT(0);
 static atomic64_t g_stat_fastlane_hits = ATOMIC64_INIT(0);
 
 static void mwan4_cfg_free_rcu(struct rcu_head *head)
@@ -154,9 +176,14 @@ static bool mwan4_is_latency_sensitive(const struct sk_buff *skb, const struct i
 			return false;
 		dport = uh->dest;
 		port = ntohs(dport);
-		/* DNS, NTP, SIP/VoIP, common game/voice control ports */
-		return port == 53 || port == 123 || port == 5060 || port == 5061 ||
-		       (port >= 3478 && port <= 3481);
+		/*
+		 * DNS / NTP only. SIP and STUN are deliberately excluded: they are
+		 * signalling/discovery flows of an application whose media/data
+		 * flows are scheduled independently. Pinning the discovery flow to
+		 * a different WAN than the data flow breaks NAT traversal
+		 * (STUN learns the wrong public endpoint, SIP media is split).
+		 */
+		return port == 53 || port == 123;
 	}
 
 	if (iph->protocol == IPPROTO_TCP) {
@@ -184,20 +211,153 @@ static bool mwan4_is_wan_ifindex(const struct mwan4_sched_cfg *cfg, int ifindex)
 	return false;
 }
 
-static const struct mwan4_wan *mwan4_find_by_mark(const struct mwan4_sched_cfg *cfg, u32 mark)
+/* -------------------------------------------------------------------------
+ * Game-flow affinity: a small, lock-protected cache with two kinds of entries.
+ *
+ *  - Host anchor (src, dst=0): once a host opens a game-like UDP flow, all of
+ *    that host's further game-like UDP flows (including to other game servers)
+ *    stay on the anchor WAN. This is what keeps a multi-server game on one
+ *    public NAT endpoint.
+ *  - Destination pin (src, dst): every new flow (UDP or TCP) to a destination
+ *    that a game UDP flow already selected stays on that WAN, so the game's
+ *    data and control connections to one server stay together.
+ *
+ * Ordinary TCP browsing/downloads and DNS/NTP/QUIC to other destinations are
+ * never touched: only the host's game-like UDP flows and flows to destinations
+ * already used by those UDP flows consult this cache. An anchor/destination is
+ * refreshed by activity and expires after game_affinity_ttl_secs of silence.
+ * ---------------------------------------------------------------------- */
+struct mwan4_affinity_entry {
+	__be32 src;
+	__be32 dst;	/* 0 = host UDP anchor, otherwise a game destination */
+	u32 fwmark;
+	unsigned long last_seen;
+};
+
+static struct mwan4_affinity_entry g_affinity[MWAN4_AFFINITY_MAX];
+static DEFINE_SPINLOCK(g_affinity_lock);
+
+static u32 mwan4_affinity_ttl(const struct mwan4_sched_cfg *cfg)
+{
+	u32 ttl = cfg->game_affinity_ttl_secs;
+
+	if (ttl < MWAN4_AFFINITY_TTL_MIN)
+		return MWAN4_AFFINITY_TTL;
+	if (ttl > MWAN4_AFFINITY_TTL_MAX)
+		return MWAN4_AFFINITY_TTL_MAX;
+	return ttl;
+}
+
+static bool mwan4_affinity_lookup(__be32 src, __be32 dst, u32 ttl_secs,
+				   u32 *fwmark)
+{
+	unsigned long now = jiffies;
+	unsigned long expire = (unsigned long)ttl_secs * HZ;
+	bool found = false;
+	u32 i;
+
+	spin_lock_bh(&g_affinity_lock);
+	for (i = 0; i < MWAN4_AFFINITY_MAX; i++) {
+		struct mwan4_affinity_entry *e = &g_affinity[i];
+
+		if (e->src != src || e->dst != dst)
+			continue;
+		if (time_after(now, e->last_seen + expire)) {
+			e->src = 0;
+			e->dst = 0;
+			break;
+		}
+		*fwmark = e->fwmark;
+		found = true;
+		break;
+	}
+	spin_unlock_bh(&g_affinity_lock);
+	return found;
+}
+
+static void mwan4_affinity_store(__be32 src, __be32 dst, u32 fwmark)
+{
+	unsigned long now = jiffies;
+	struct mwan4_affinity_entry *victim = NULL;
+	u32 i;
+
+	spin_lock_bh(&g_affinity_lock);
+	for (i = 0; i < MWAN4_AFFINITY_MAX; i++) {
+		struct mwan4_affinity_entry *e = &g_affinity[i];
+
+		if (e->src == src && e->dst == dst) {
+			e->fwmark = fwmark;
+			e->last_seen = now;
+			goto out;
+		}
+	}
+	for (i = 0; i < MWAN4_AFFINITY_MAX; i++) {
+		struct mwan4_affinity_entry *e = &g_affinity[i];
+
+		if (!e->src) {
+			victim = e;
+			break;
+		}
+		if (!victim || time_before(e->last_seen, victim->last_seen))
+			victim = e;
+	}
+	if (victim) {
+		victim->src = src;
+		victim->dst = dst;
+		victim->fwmark = fwmark;
+		victim->last_seen = now;
+	}
+out:
+	spin_unlock_bh(&g_affinity_lock);
+}
+
+static u32 mwan4_affinity_count(u32 ttl_secs)
+{
+	unsigned long now = jiffies;
+	unsigned long expire = (unsigned long)ttl_secs * HZ;
+	u32 i, count = 0;
+
+	spin_lock_bh(&g_affinity_lock);
+	for (i = 0; i < MWAN4_AFFINITY_MAX; i++) {
+		struct mwan4_affinity_entry *e = &g_affinity[i];
+
+		if (e->src && !time_after(now, e->last_seen + expire))
+			count++;
+	}
+	spin_unlock_bh(&g_affinity_lock);
+	return count;
+}
+
+/* A game/voice UDP flow: a public destination outside the bulk/service set. */
+static bool mwan4_is_game_udp(const struct sk_buff *skb, const struct iphdr *iph)
+{
+	struct udphdr _uh, *uh;
+	u16 dport;
+
+	if (iph->protocol != IPPROTO_UDP)
+		return false;
+	uh = skb_header_pointer(skb, iph->ihl * 4, sizeof(_uh), &_uh);
+	if (!uh)
+		return false;
+	dport = ntohs(uh->dest);
+	return dport != 53 && dport != 80 && dport != 123 && dport != 443;
+}
+
+static struct mwan4_wan *mwan4_wan_by_mark(struct mwan4_sched_cfg *cfg, u32 mark)
 {
 	u32 i;
 
 	for (i = 0; i < cfg->wan_count; i++) {
-		if (cfg->wans[i].fwmark == mark && !cfg->wans[i].degraded)
+		if (cfg->wans[i].fwmark == mark)
 			return &cfg->wans[i];
 	}
 	return NULL;
 }
 
 /*
- * Pick the best active WAN for a new flow (lockless, O(wan_count)).
- * Lower score wins.
+ * Pick the best eligible WAN for a new flow (lockless, O(wan_count)).
+ * Lower score wins. WANs marked ineligible keep their established flows but are
+ * skipped here as long as at least one eligible WAN exists.
  */
 static struct mwan4_wan *mwan4_pick_wan(struct mwan4_sched_cfg *cfg, bool latency_sensitive)
 {
@@ -205,11 +365,11 @@ static struct mwan4_wan *mwan4_pick_wan(struct mwan4_sched_cfg *cfg, bool latenc
 	u64 best_score = U64_MAX;
 	u32 min_rtt = cfg->min_rtt_us ? cfg->min_rtt_us : 1000;
 	u32 i;
-	bool any_undegraded = false;
+	bool any_eligible = false;
 
 	for (i = 0; i < cfg->wan_count; i++) {
-		if (!cfg->wans[i].degraded) {
-			any_undegraded = true;
+		if (!cfg->wans[i].ineligible) {
+			any_eligible = true;
 			break;
 		}
 	}
@@ -220,7 +380,7 @@ static struct mwan4_wan *mwan4_pick_wan(struct mwan4_sched_cfg *cfg, bool latenc
 		u32 burst;
 		u64 score;
 
-		if (any_undegraded && w->degraded)
+		if (any_eligible && w->ineligible)
 			continue;
 
 		util_pm = READ_ONCE(w->util_pm);
@@ -237,7 +397,13 @@ static struct mwan4_wan *mwan4_pick_wan(struct mwan4_sched_cfg *cfg, bool latenc
 
 			score = rtt_score + cong_pen + loss_pen;
 		} else if (cfg->mode == MWAN4_MODE_LATENCY) {
-			u64 rtt_rel = min_rtt ? ((u64)w->rtt_us * 1000) / min_rtt : 1000;
+			/*
+			 * No RTT sample yet (link just came up, probe still pending):
+			 * assume 3x the best known RTT. Treating it as 0 would make an
+			 * unmeasured WAN win every new flow.
+			 */
+			u64 rtt = w->rtt_us ? (u64)w->rtt_us : (u64)min_rtt * 3;
+			u64 rtt_rel = min_rtt ? (rtt * 1000) / min_rtt : 1000;
 			u64 burst_pen = ((u64)burst * 120) / w->weight;
 
 			score = rtt_rel + util_pm + burst_pen + (u64)w->loss_pm * 4;
@@ -278,9 +444,9 @@ static unsigned int mwan4_prerouting_hook(void *priv,
 	struct iphdr *iph;
 	struct nf_conn *ct;
 	enum ip_conntrack_info ctinfo;
-	u32 mask, existing_mark;
+	u32 mask, existing_mark, affinity_ttl;
 	struct mwan4_wan *chosen;
-	bool lat_fast;
+	bool lat_sensitive, lat_fast;
 
 	if (!skb || !state->in)
 		return NF_ACCEPT;
@@ -311,21 +477,112 @@ static unsigned int mwan4_prerouting_hook(void *priv,
 		return NF_ACCEPT;
 
 	existing_mark = ct->mark & mask;
-	if (ctinfo != IP_CT_NEW && existing_mark != 0) {
-		if (mwan4_find_by_mark(cfg, existing_mark)) {
-			skb->mark = (skb->mark & ~mask) | existing_mark;
+
+	/*
+	 * RELATED flows (ALG data/media connections, e.g. FTP or SIP) inherit the
+	 * master connection's WAN; the main-table ECMP would otherwise send them
+	 * out a different one.
+	 */
+	if (existing_mark == 0 && ct->master &&
+	    (ctinfo == IP_CT_RELATED || ctinfo == IP_CT_RELATED_REPLY)) {
+		u32 master_mark = READ_ONCE(ct->master->mark) & mask;
+
+		if (master_mark) {
+			ct->mark = (ct->mark & ~mask) | master_mark;
+			skb->mark = (skb->mark & ~mask) | master_mark;
 			atomic64_inc(&g_stat_sticky_hits);
 			return NF_ACCEPT;
 		}
-		/* Previously selected WAN is gone/degraded -> reselect */
-		atomic64_inc(&g_stat_failover_reselects);
 	}
 
-	if (ctinfo != IP_CT_NEW && existing_mark == 0)
+	/*
+	 * Established flows are pinned to the WAN they were born on. Never rewrite
+	 * ct->mark here: the conntrack SNAT binding is already fixed to the old
+	 * WAN's address, so moving the flow to another WAN would emit packets with
+	 * a foreign source address (dropped upstream) and black-hole the replies.
+	 * If the owning WAN has already left the table, keep the mark anyway and let
+	 * userspace flush the conntrack entry (it drops the WAN from this table in
+	 * the same tick).
+	 */
+	if (existing_mark != 0) {
+		skb->mark = (skb->mark & ~mask) | existing_mark;
+		atomic64_inc(&g_stat_sticky_hits);
+		return NF_ACCEPT;
+	}
+
+	if (ctinfo != IP_CT_NEW)
 		return NF_ACCEPT;
 
-	lat_fast = cfg->latency_fastlane && mwan4_is_latency_sensitive(skb, iph);
-	chosen = mwan4_pick_wan(cfg, lat_fast);
+	lat_sensitive = cfg->latency_fastlane && mwan4_is_latency_sensitive(skb, iph);
+	lat_fast = lat_sensitive;
+	chosen = NULL;
+	affinity_ttl = mwan4_affinity_ttl(cfg);
+
+	/*
+	 * Game-flow affinity: the host anchor keeps all game-like UDP flows of
+	 * one host on one WAN (multi-server games keep one public NAT endpoint),
+	 * while a per-destination pin keeps UDP and TCP flows to each of those
+	 * servers on that same WAN. TCP/QUIC/DNS to unrelated destinations never
+	 * consult the cache, so browsing and downloads keep normal balancing.
+	 * Latency services (DNS/NTP/ICMP/SSH) are exempt when fastlane is on.
+	 */
+	if (cfg->game_affinity && !lat_sensitive) {
+		u32 affinity_mark = 0;
+		bool game_udp = mwan4_is_game_udp(skb, iph);
+
+		if (game_udp) {
+			/* Host anchor first: all game UDP flows share one WAN. */
+			if (mwan4_affinity_lookup(iph->saddr, 0, affinity_ttl,
+						  &affinity_mark)) {
+				chosen = mwan4_wan_by_mark(cfg, affinity_mark);
+				if (chosen)
+					mwan4_affinity_store(iph->saddr, 0,
+							     chosen->fwmark);
+			}
+			/* Anchor evicted but a destination pin survived: adopt it. */
+			if (!chosen &&
+			    mwan4_affinity_lookup(iph->saddr, iph->daddr,
+						  affinity_ttl, &affinity_mark)) {
+				chosen = mwan4_wan_by_mark(cfg, affinity_mark);
+				if (chosen)
+					mwan4_affinity_store(iph->saddr, 0,
+							     chosen->fwmark);
+			}
+			if (!chosen) {
+				chosen = mwan4_pick_wan(cfg, false);
+				if (chosen)
+					mwan4_affinity_store(iph->saddr, 0,
+							     chosen->fwmark);
+			}
+			if (chosen)
+				mwan4_affinity_store(iph->saddr, iph->daddr,
+						     chosen->fwmark);
+		} else if (mwan4_affinity_lookup(iph->saddr, iph->daddr,
+						  affinity_ttl, &affinity_mark)) {
+			/*
+			 * TCP or non-game UDP to a game destination: follow the
+			 * destination pin and keep the host anchor alive.
+			 */
+			chosen = mwan4_wan_by_mark(cfg, affinity_mark);
+			if (chosen) {
+				u32 anchor_mark = 0;
+
+				mwan4_affinity_store(iph->saddr, iph->daddr,
+						     chosen->fwmark);
+				if (mwan4_affinity_lookup(iph->saddr, 0,
+							  affinity_ttl, &anchor_mark)) {
+					if (anchor_mark == chosen->fwmark)
+						mwan4_affinity_store(iph->saddr, 0,
+								     chosen->fwmark);
+				} else {
+					mwan4_affinity_store(iph->saddr, 0,
+							     chosen->fwmark);
+				}
+			}
+		}
+	}
+	if (!chosen)
+		chosen = mwan4_pick_wan(cfg, lat_fast);
 	if (!chosen)
 		return NF_ACCEPT;
 
@@ -345,7 +602,14 @@ static const struct nf_hook_ops mwan4_nf_ops[] = {
 		.hook		= mwan4_prerouting_hook,
 		.pf		= NFPROTO_IPV4,
 		.hooknum	= NF_INET_PRE_ROUTING,
-		.priority	= NF_IP_PRI_MANGLE - 1,
+		/*
+		 * Run *after* nat dstnat (-100) but before the routing decision:
+		 *  - DNAT'ed hairpin / port-forward traffic is then seen with its
+		 *    final (private) destination and is skipped, instead of being
+		 *    marked by the pre-DNAT public address and routed back out a WAN;
+		 *  - no later mangle (-150) rule can clobber the mark we set.
+		 */
+		.priority	= NF_IP_PRI_NAT_DST + 1,
 	},
 };
 
@@ -442,42 +706,61 @@ static void mwan4_sample_work_fn(struct work_struct *work)
 /*
  * /proc/net/mwan4_sched protocol (text, atomic write):
  *
- *   mode <0|1|2> [mark_mask_hex] [latency_fastlane 0|1]
- *   wan <ifname> <ifindex> <fwmark_hex> <weight> <down_kbps> <up_kbps> <rtt_us> <loss_pm> <degraded>
+ *   mode <0|1|2> [mark_mask_hex] [latency_fastlane 0|1] [game_affinity 0|1] [affinity_ttl_secs]
+ *   wan <ifname> <ifindex> <fwmark_hex> <weight> <down_kbps> <up_kbps> <rtt_us> <loss_pm> <ineligible>
  *   ...
  *
+ * "ineligible" marks a WAN that still owns its established flows but must not
+ * receive new ones (degraded, or a non-primary backup).
+ * "aff host" lines are per-host UDP anchors; "aff flow" lines are
+ * per-destination pins (src -> dst) created by game UDP flows.
  * Writing "mode 0" disables scheduling and clears active WANs.
  */
 static int mwan4_proc_show(struct seq_file *m, void *v)
 {
 	struct mwan4_sched_cfg *cfg;
-	u32 i;
+	struct mwan4_affinity_entry *snapshot;
+	u32 i, aff_count = 0, aff_entries = 0, aff_ttl = 0;
+
+	/* GFP_KERNEL allocation must happen outside the RCU read-side section. */
+	snapshot = kcalloc(MWAN4_AFFINITY_MAX, sizeof(*snapshot), GFP_KERNEL);
 
 	rcu_read_lock();
 	cfg = rcu_dereference(g_cfg);
 	if (!cfg) {
-		seq_puts(m, "version=" MWAN4_SCHED_VERSION " mode=0 wans=0\n");
 		rcu_read_unlock();
+		kfree(snapshot);
+		seq_puts(m, "version=" MWAN4_SCHED_VERSION " mode=0 wans=0\n");
 		return 0;
 	}
 
+	aff_ttl = mwan4_affinity_ttl(cfg);
+	if (cfg->game_affinity) {
+		aff_entries = mwan4_affinity_count(aff_ttl);
+	} else {
+		kfree(snapshot);
+		snapshot = NULL;
+	}
+
 	seq_printf(m,
-		   "version=%s mode=%u mark_mask=0x%08x fastlane=%u wans=%u new_flows=%lld sticky_hits=%lld failovers=%lld fastlane_hits=%lld\n",
+		   "version=%s mode=%u mark_mask=0x%08x fastlane=%u affinity=%u affinity_ttl=%u affinity_entries=%u wans=%u new_flows=%lld sticky_hits=%lld fastlane_hits=%lld\n",
 		   MWAN4_SCHED_VERSION,
 		   cfg->mode,
 		   cfg->mark_mask,
 		   cfg->latency_fastlane,
+		   cfg->game_affinity,
+		   aff_ttl,
+		   aff_entries,
 		   cfg->wan_count,
 		   atomic64_read(&g_stat_new_flows),
 		   atomic64_read(&g_stat_sticky_hits),
-		   atomic64_read(&g_stat_failover_reselects),
 		   atomic64_read(&g_stat_fastlane_hits));
 
 	for (i = 0; i < cfg->wan_count; i++) {
 		const struct mwan4_wan *w = &cfg->wans[i];
 
 		seq_printf(m,
-			   "wan name=%s ifindex=%d mark=0x%08x weight=%u util_pm=%u rx_bps=%llu tx_bps=%llu rtt_us=%u loss_pm=%u degraded=%u burst=%d flows=%lld\n",
+			   "wan name=%s ifindex=%d mark=0x%08x weight=%u util_pm=%u rx_bps=%llu tx_bps=%llu rtt_us=%u loss_pm=%u ineligible=%u burst=%d flows=%lld\n",
 			   w->name,
 			   w->ifindex,
 			   w->fwmark,
@@ -487,11 +770,49 @@ static int mwan4_proc_show(struct seq_file *m, void *v)
 			   w->tx_bps_ewma,
 			   w->rtt_us,
 			   w->loss_pm,
-			   w->degraded,
+			   w->ineligible,
 			   atomic_read(&w->burst_flows),
 			   atomic64_read(&w->total_flows));
 	}
 	rcu_read_unlock();
+
+	/*
+	 * The affinity cache has its own spinlock, and seq_printf may resize the
+	 * seq buffer (GFP_KERNEL), so snapshot it and print outside the RCU
+	 * read-side section.
+	 */
+	if (snapshot) {
+		unsigned long now = jiffies;
+		unsigned long expire = (unsigned long)aff_ttl * HZ;
+
+		spin_lock_bh(&g_affinity_lock);
+		for (i = 0; i < MWAN4_AFFINITY_MAX; i++) {
+			const struct mwan4_affinity_entry *e = &g_affinity[i];
+
+			if (!e->src || time_after(now, e->last_seen + expire))
+				continue;
+			if (aff_count >= MWAN4_AFFINITY_MAX)
+				break;
+			snapshot[aff_count++] = *e;
+		}
+		spin_unlock_bh(&g_affinity_lock);
+
+		for (i = 0; i < aff_count; i++) {
+			const struct mwan4_affinity_entry *e = &snapshot[i];
+
+			if (e->dst)
+				seq_printf(m,
+					   "aff flow src=%pI4 dst=%pI4 mark=0x%08x age_ms=%u\n",
+					   &e->src, &e->dst, e->fwmark,
+					   jiffies_to_msecs(now - e->last_seen));
+			else
+				seq_printf(m,
+					   "aff host src=%pI4 mark=0x%08x age_ms=%u\n",
+					   &e->src, e->fwmark,
+					   jiffies_to_msecs(now - e->last_seen));
+		}
+		kfree(snapshot);
+	}
 	return 0;
 }
 
@@ -522,7 +843,9 @@ static ssize_t mwan4_proc_write(struct file *file, const char __user *ubuf,
 
 	new_cfg->mode = MWAN4_MODE_BALANCED;
 	new_cfg->mark_mask = MWAN4_DEFAULT_MASK;
-	new_cfg->latency_fastlane = 1;
+	new_cfg->latency_fastlane = 0;
+	new_cfg->game_affinity = 0;
+	new_cfg->game_affinity_ttl_secs = MWAN4_AFFINITY_TTL;
 	new_cfg->min_rtt_us = U32_MAX;
 
 	p = kbuf;
@@ -533,8 +856,10 @@ static ssize_t mwan4_proc_write(struct file *file, const char __user *ubuf,
 			continue;
 
 		if (strncmp(line, "mode ", 5) == 0) {
-			u32 mode = 0, mask = MWAN4_DEFAULT_MASK, fastlane = 1;
-			int n = sscanf(line + 5, "%u %x %u", &mode, &mask, &fastlane);
+			u32 mode = 0, mask = MWAN4_DEFAULT_MASK, fastlane = 0;
+			u32 affinity = 0, ttl = MWAN4_AFFINITY_TTL;
+			int n = sscanf(line + 5, "%u %x %u %u %u",
+				       &mode, &mask, &fastlane, &affinity, &ttl);
 
 			if (n >= 1 && mode <= MWAN4_MODE_LATENCY)
 				new_cfg->mode = mode;
@@ -542,11 +867,20 @@ static ssize_t mwan4_proc_write(struct file *file, const char __user *ubuf,
 				new_cfg->mark_mask = mask;
 			if (n >= 3)
 				new_cfg->latency_fastlane = fastlane ? 1 : 0;
+			if (n >= 4)
+				new_cfg->game_affinity = affinity ? 1 : 0;
+			if (n >= 5) {
+				if (ttl < MWAN4_AFFINITY_TTL_MIN)
+					ttl = MWAN4_AFFINITY_TTL_MIN;
+				if (ttl > MWAN4_AFFINITY_TTL_MAX)
+					ttl = MWAN4_AFFINITY_TTL_MAX;
+				new_cfg->game_affinity_ttl_secs = ttl;
+			}
 		} else if (strncmp(line, "wan ", 4) == 0) {
 			struct mwan4_wan *w;
 			char name[IFNAMSIZ] = {0};
 			int ifindex = 0;
-			u32 fwmark = 0, weight = 1, rtt_us = 0, loss_pm = 0, degraded = 0;
+			u32 fwmark = 0, weight = 1, rtt_us = 0, loss_pm = 0, ineligible = 0;
 			unsigned long long down_kbps = 0, up_kbps = 0;
 			int n;
 
@@ -555,7 +889,7 @@ static ssize_t mwan4_proc_write(struct file *file, const char __user *ubuf,
 
 			n = sscanf(line + 4, "%15s %d %x %u %llu %llu %u %u %u",
 				   name, &ifindex, &fwmark, &weight,
-				   &down_kbps, &up_kbps, &rtt_us, &loss_pm, &degraded);
+				   &down_kbps, &up_kbps, &rtt_us, &loss_pm, &ineligible);
 			if (n < 4 || ifindex <= 0 || fwmark == 0)
 				continue;
 
@@ -574,11 +908,11 @@ static ssize_t mwan4_proc_write(struct file *file, const char __user *ubuf,
 			w->up_bps_cap = up_kbps * 1000ULL;
 			w->rtt_us = rtt_us;
 			w->loss_pm = min_t(u32, loss_pm, 1000U);
-			w->degraded = degraded ? 1 : 0;
+			w->ineligible = ineligible ? 1 : 0;
 			atomic_set(&w->burst_flows, 0);
 			atomic64_set(&w->total_flows, 0);
 
-			if (!w->degraded && rtt_us > 0 && rtt_us < new_cfg->min_rtt_us)
+			if (!w->ineligible && rtt_us > 0 && rtt_us < new_cfg->min_rtt_us)
 				new_cfg->min_rtt_us = rtt_us;
 
 			new_cfg->wan_count++;
@@ -587,6 +921,13 @@ static ssize_t mwan4_proc_write(struct file *file, const char __user *ubuf,
 
 	if (new_cfg->min_rtt_us == U32_MAX)
 		new_cfg->min_rtt_us = 1000;
+
+	/* Disabling the feature must not leave stale pins behind. */
+	if (!new_cfg->game_affinity) {
+		spin_lock_bh(&g_affinity_lock);
+		memset(g_affinity, 0, sizeof(g_affinity));
+		spin_unlock_bh(&g_affinity_lock);
+	}
 
 	/* Preserve live rate EWMA & counters for unchanged WANs across config updates */
 	mutex_lock(&g_cfg_lock);

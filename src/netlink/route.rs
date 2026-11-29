@@ -930,6 +930,7 @@ impl RouteManager {
     }
 
     /// 组出 nexthop group 讯息：buckets = Some(n) 则附 NHA_RES_GROUP(BUCKETS + IDLE_TIMER + UNBALANCED_TIMER) + NHA_GROUP_TYPE=RES（resilient）。
+    #[allow(clippy::too_many_arguments)] // 参数与 netlink 属性一一对应，拆成结构体反而更难核对
     fn build_nexthop_group_msg(
         seq: u32,
         group_id: u32,
@@ -1845,7 +1846,9 @@ impl RouteManager {
     /// 转储主表中「非 mwan4 下发」的 IPv4 默认路由网关（ifindex -> gateway）。
     /// 用于 gateway 留空的 DHCP/以太网 WAN 自动探测网关，避免退化成无网关直连路由在广播网段断流。
     #[cfg(target_os = "linux")]
-    pub fn dump_external_gateways(&mut self) -> io::Result<std::collections::HashMap<u32, Ipv4Addr>> {
+    pub fn dump_external_gateways(
+        &mut self,
+    ) -> io::Result<std::collections::HashMap<u32, Ipv4Addr>> {
         let mut out: std::collections::HashMap<u32, (u32, Ipv4Addr)> =
             std::collections::HashMap::new();
         for body in self.dump_route_messages(AF_INET)? {
@@ -1937,7 +1940,9 @@ impl RouteManager {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn dump_external_gateways(&mut self) -> io::Result<std::collections::HashMap<u32, Ipv4Addr>> {
+    pub fn dump_external_gateways(
+        &mut self,
+    ) -> io::Result<std::collections::HashMap<u32, Ipv4Addr>> {
         Ok(std::collections::HashMap::new())
     }
 
@@ -1951,6 +1956,7 @@ impl RouteManager {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::type_complexity)] // 内部转储的临时元组，起名反而分散读代码的注意力
     fn dump_main_default_route_metas(
         &mut self,
         family: u8,
@@ -2903,7 +2909,9 @@ impl RouteManager {
                 *metric == self.priority && *proto == RTPROT_MWAN4 && *nh_id == Some(group_id)
             }),
             Err(e) => {
-                debug!("[RouteManager] resilient route dump failed ({e}); assuming ours is present");
+                debug!(
+                    "[RouteManager] resilient route dump failed ({e}); assuming ours is present"
+                );
                 true
             }
         }

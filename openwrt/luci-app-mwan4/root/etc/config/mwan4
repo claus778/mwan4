@@ -35,6 +35,17 @@ config global 'global'
 	option resilient_unbalanced_timer_secs '60'
 	# 多路径哈希策略（默认 l4）：l4 按五元组散列避免同目的 IP 连线全挤单线
 	option multipath_hash_policy 'l4'
+	# 内核分流模块（kmod-mwan4-sched）总开关：1 = 模块已加载时由内核按实时利用率接管「新流」选路；0 = 完全退回原生 ECMP
+	option kmod_enabled '1'
+	# 内核快车道（预设 0 关闭）：1 = 把 ICMP/DNS/NTP/SSH 固定到最低 RTT 线路。
+	# 刻意不包含 SIP/STUN：它们是多流应用的信令/发现流，和数据流分处不同 WAN 会破坏 NAT 打洞。
+	option latency_fastlane '0'
+	# 游戏流量组黏性（预设 1）：游戏类 UDP 新流建立主机 anchor，其后续游戏 UDP 流（含多服务器）
+	# 固定同一 WAN；每个被游戏 UDP 使用过的目的 IP 存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。
+	# 普通浏览/下载到其他目的不受影响。需 kmod-mwan4-sched v1.3.0+。
+	option game_affinity '1'
+	# anchor/pin 静默过期时间（秒，30 ~ 3600），由活动刷新。
+	option game_affinity_ttl_secs '300'
 	# 负载感知分流：依实测速率 vs 每条 interface 容量下修过载线权重；启用时每条 interface 必须填 max_mbps
 	option load_aware '0'
 	option load_target_ratio '0.80'

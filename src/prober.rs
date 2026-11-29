@@ -521,8 +521,18 @@ pub async fn probe_interface(
 
     // 第一阶段：只探主目标（限制在 60% 预算内，确保主目标超时时仍有余量并发回退其余目标，整拍不超过 1×timeout）。
     let deadline = Instant::now() + timeout;
-    let primary_budget = timeout.mul_f32(0.6).max(Duration::from_millis(150)).min(timeout);
-    let primary = probe_one(iface, targets[primary_idx], primary_budget, mode, dns_domain).await;
+    let primary_budget = timeout
+        .mul_f32(0.6)
+        .max(Duration::from_millis(150))
+        .min(timeout);
+    let primary = probe_one(
+        iface,
+        targets[primary_idx],
+        primary_budget,
+        mode,
+        dns_domain,
+    )
+    .await;
     if primary.success {
         debug!(
             "[{}] Probe success ({}) to {} with RTT {:?}",

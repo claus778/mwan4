@@ -288,3 +288,15 @@ msgstr "请输入有效的 IPv4 或 IPv4:端口"
 
 msgid "MWAN4 configuration saved and applied."
 msgstr "MWAN4 配置已保存并应用。"
+
+msgid "Kernel Flow Scheduler"
+msgstr "内核分流调度"
+
+msgid "Latency Fast Lane"
+msgstr "延迟快车道"
+
+msgid "Game Flow Affinity"
+msgstr "游戏流量组黏性"
+
+msgid "Flow Affinity Hold Time (s)"
+msgstr "流量黏性保持时间（秒）"

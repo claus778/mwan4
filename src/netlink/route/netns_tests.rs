@@ -501,7 +501,11 @@ fn netns_route_lifecycle() {
     let l4 = crate::apply_multipath_hash(Some(MultipathHashPolicy::L4), false);
     assert_eq!(l4[0].1.policy, Some(1), "l4 必须写成 policy=1");
     assert!(!l4[0].1.l3_only(), "policy=1 不该被判成 L3-only");
-    assert_eq!(read_sysctl(fields_path), Some(55), "同时把位元补齐到 L4 (55)");
+    assert_eq!(
+        read_sysctl(fields_path),
+        Some(55),
+        "同时把位元补齐到 L4 (55)"
+    );
     let l4_map = flow_map_ports(&devs_f, "10.6.9.9", cdn, &ports);
     let on0 = l4_map.iter().filter(|d| d.as_str() == "mwf0").count();
     eprintln!(

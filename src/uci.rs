@@ -564,6 +564,20 @@ impl UciDocument {
             if let Some(v) = global.get_option("allow_dynamic_weights_on_standard") {
                 cfg.allow_dynamic_weights_on_standard = parse_uci_bool(v)?;
             }
+            if let Some(v) = global.get_option("kmod_enabled") {
+                cfg.kmod_enabled = parse_uci_bool(v)?;
+            }
+            if let Some(v) = global.get_option("latency_fastlane") {
+                cfg.latency_fastlane = parse_uci_bool(v)?;
+            }
+            if let Some(v) = global.get_option("game_affinity") {
+                cfg.game_affinity = parse_uci_bool(v)?;
+            }
+            if let Some(v) = global.get_option("game_affinity_ttl_secs") {
+                cfg.game_affinity_ttl_secs = v
+                    .parse()
+                    .map_err(|_| format!("global.game_affinity_ttl_secs: invalid number '{v}'"))?;
+            }
             if let Some(v) = global.get_option("probe_mode") {
                 cfg.probe_mode = match v {
                     "tcp" => ProbeMode::Tcp,
@@ -788,6 +802,9 @@ EXAMPLES:
     {bin_name} uci show
     {bin_name} uci set global.weight_mode=aggregate
     {bin_name} uci set global.dns_listen_port=5354
+    {bin_name} uci set global.kmod_enabled=0
+    {bin_name} uci set global.latency_fastlane=1
+    {bin_name} uci set global.game_affinity=0
     {bin_name} uci add_list wan1.dns_servers=202.96.128.86
     {bin_name} uci validate
 "#

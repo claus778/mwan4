@@ -282,3 +282,15 @@ msgstr ""
 
 msgid "MWAN4 configuration saved and applied."
 msgstr ""
+
+msgid "Kernel Flow Scheduler"
+msgstr ""
+
+msgid "Latency Fast Lane"
+msgstr ""
+
+msgid "Game Flow Affinity"
+msgstr ""
+
+msgid "Flow Affinity Hold Time (s)"
+msgstr ""

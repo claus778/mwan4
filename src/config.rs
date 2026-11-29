@@ -381,6 +381,25 @@ pub struct DaemonConfig {
     /// 实测内核预设的 L3 会让同一目的 IP、只差来源埠的 24 条连线 100% 走同一条 WAN；`fib_multipath_hash_fields` 可写入但被内核忽略，有效开关是 policy。
     #[serde(default = "default_multipath_hash_policy")]
     pub multipath_hash_policy: Option<MultipathHashPolicy>,
+    /// 内核态分流模块（kmod-mwan4-sched）总开关（预设 true）：模块已加载时由内核按实时利用率接管新流选路。
+    /// 设为 false 即完全退回原生 ECMP（`policies` 仍可用）；模块仍加载时会主动清空其调度表，避免残留 mark。
+    #[serde(default = "default_kmod_enabled")]
+    pub kmod_enabled: bool,
+    /// 内核分流模块的延迟快车道（预设 false）：把 ICMP/DNS/NTP/SSH 这类单流小流量固定到最低 RTT 线路。
+    /// 预设关闭：多流应用的信令/发现流（SIP、STUN）与数据流分处不同 WAN 会破坏 NAT 打洞，
+    /// 所以内核不再把它们列入快车道，且只有显式开启时才启用整条快车道。
+    #[serde(default)]
+    pub latency_fastlane: bool,
+    /// 游戏流量黏性（预设 true）：同一 LAN 源 IP 出现“游戏类 UDP 新流”（目的端口不属于 53/80/123/443）
+    /// 后建立该主机的 anchor，同一主机的所有游戏类 UDP 流（含多服务器）固定到同一 WAN；每个被游戏
+    /// UDP 流使用过的目的 IP 另存一个 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。
+    /// 普通浏览/下载/QUIC 到其他目的完全不受影响；只影响新流，既有连接不会被改派。
+    #[serde(default = "default_game_affinity")]
+    pub game_affinity: bool,
+    /// 游戏流量黏性的保持时间（秒，预设 300，范围 30 ~ 3600）：anchor 与目的 pin 由活动刷新，
+    /// 静默超过该时间后自动过期。
+    #[serde(default = "default_game_affinity_ttl_secs")]
+    pub game_affinity_ttl_secs: u32,
     /// ECMP 权重模式：`static`（预设）或 `quality`（依 LQE 品质动态调整）
     #[serde(default)]
     pub weight_mode: WeightMode,
@@ -511,6 +530,20 @@ fn default_multipath_hash_policy() -> Option<MultipathHashPolicy> {
     Some(MultipathHashPolicy::L4)
 }
 
+/// 预设启用：模块存在即由内核接管首包选路（关掉需要显式 `kmod_enabled: false`）。
+fn default_kmod_enabled() -> bool {
+    true
+}
+
+/// 预设启用：游戏主机的新流黏在同一 WAN，避免游戏 NAT 端点每局漂移。
+fn default_game_affinity() -> bool {
+    true
+}
+
+fn default_game_affinity_ttl_secs() -> u32 {
+    300
+}
+
 fn default_dns_probe_domain() -> String {
     "baidu.com".to_string()
 }
@@ -557,6 +590,10 @@ impl Default for DaemonConfig {
             resilient_unbalanced_timer_secs: default_resilient_unbalanced_timer_secs(),
             remove_routes_on_exit: default_remove_routes_on_exit(),
             multipath_hash_policy: default_multipath_hash_policy(),
+            kmod_enabled: default_kmod_enabled(),
+            latency_fastlane: false,
+            game_affinity: default_game_affinity(),
+            game_affinity_ttl_secs: default_game_affinity_ttl_secs(),
             weight_mode: WeightMode::default(),
             dynamic_weight_interval_ms: default_dynamic_weight_interval_ms(),
             dynamic_weight_min_ratio: default_dynamic_weight_min_ratio(),
@@ -743,6 +780,12 @@ impl DaemonConfig {
             return Err(format!(
                 "resilient_unbalanced_timer_secs {} out of range (0 ~ 3600)",
                 self.resilient_unbalanced_timer_secs
+            ));
+        }
+        if !(30..=3600).contains(&self.game_affinity_ttl_secs) {
+            return Err(format!(
+                "game_affinity_ttl_secs {} out of range (30 ~ 3600)",
+                self.game_affinity_ttl_secs
             ));
         }
         crate::dns::validate_dns_domain(&self.dns_probe_domain)?;
@@ -1325,6 +1368,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_kernel_scheduler_config_defaults() {
+        let cfg = DaemonConfig::default();
+        assert!(cfg.kmod_enabled);
+        assert!(!cfg.latency_fastlane);
+        assert!(cfg.game_affinity);
+        assert_eq!(cfg.game_affinity_ttl_secs, 300);
+
+        // 旧设定档没有这些栏位：必须保持「内核调度启用、快车道关闭、游戏黏性开启」。
+        let old: DaemonConfig =
+            serde_json::from_str(r#"{"interfaces":[{"name":"wan1"}]}"#).unwrap();
+        assert!(old.kmod_enabled);
+        assert!(!old.latency_fastlane);
+        assert!(old.game_affinity);
+        assert_eq!(old.game_affinity_ttl_secs, 300);
+        assert!(old.validate().is_ok());
+
+        let explicit: DaemonConfig = serde_json::from_str(
+            r#"{"kmod_enabled":false,"latency_fastlane":true,
+                "game_affinity":false,"game_affinity_ttl_secs":120,
+                "interfaces":[{"name":"wan1"}]}"#,
+        )
+        .unwrap();
+        assert!(!explicit.kmod_enabled);
+        assert!(explicit.latency_fastlane);
+        assert!(!explicit.game_affinity);
+        assert_eq!(explicit.game_affinity_ttl_secs, 120);
+        assert!(explicit.validate().is_ok());
+    }
+
+    #[test]
+    fn test_game_affinity_ttl_bounds() {
+        let mut cfg = DaemonConfig::default();
+        cfg.game_affinity_ttl_secs = 29;
+        assert!(cfg.validate().is_err());
+        cfg.game_affinity_ttl_secs = 30;
+        assert!(cfg.validate().is_ok());
+        cfg.game_affinity_ttl_secs = 3600;
+        assert!(cfg.validate().is_ok());
+        cfg.game_affinity_ttl_secs = 3601;
+        assert!(cfg.validate().is_err());
     }
 
     /// 位元值取自 Linux 6.12+ `include/net/ip_fib.h` UAPI，并与 `src/main.rs` 的 L3/L4 遮罩常数一致。

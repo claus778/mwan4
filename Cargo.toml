@@ -1,6 +1,6 @@
 [package]
 name = "mwan4"
-version = "1.0.0"
+version = "1.0.3"
 edition = "2024"
 # edition 2024 需要 rustc >= 1.85；明确宣告让旧工具链（例如 OpenWrt SDK 内建的
 # rustc）在建置阶段就报错，而不是吐出难以理解的语法错误。

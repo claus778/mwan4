@@ -25,6 +25,8 @@
   - **不打断高速测速的 FIB 更新**：成员权重变更仅通过 `RTM_NEWNEXTHOP` 更新弹性桶而不重复重写路由表项，避免触发 `nf_flow_table` / 硬件 Flow Offload 缓存失效。
   - **余量感知聚合分流（`weight_mode: "aggregate"`）**：综合各 WAN 剩余空闲带宽与 RTT/丢包动态调整权重，并在多连接场景（多线程下载、P2P、视频分段）持续把新流导向最空闲的健康线路；支持非整数倍带宽精确比例化（如 `300M:200M` → `3:2`）。
   - **L4 哈希分流（默认 `multipath_hash_policy: "l4"`）**：按五元组打散同一目的 IP 的多条连接，并每 30 秒自检修复被外部脚本改回 L3 的内核参数。
+  - **可选内核态首包调度（`kmod-mwan4-sched`，需 v1.3.0+）**：加载模块后由内核按实时利用率/权重为新流选出口（`kmod_enabled: false` 可完全退回原生 ECMP）。既有连接永不改派——故障切换只清离开线路的 conntrack，避免「换出口不换 NAT 源 IP」造成的断流；`latency_fastlane`（默认关闭）才会把 ICMP/DNS/NTP/SSH 固定到最低 RTT 线路（不含 SIP/STUN，防止拆散多流应用的打洞）。旧版模块会被守护进程拒绝并回退 ECMP。
+  - **游戏流量组黏性（`game_affinity`，默认开启）**：同一 LAN 主机出现游戏类 UDP 新流（目的端口不属于 `53/80/123/443`）后，建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。每个被游戏 UDP 流使用过的目的 IP 另存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。普通浏览/下载/QUIC 到其他目的完全不受影响；只影响新流，既有连接不会被改派。
 - **高可靠健康探测（LQE）**
   - 支持 **TCP SYN** 与 **UDP DNS（RFC 1035）** 双模探测，使用 `SO_BINDTODEVICE` + 每 WAN 独立探针路由表，与主表解耦。
   - 滑动窗口 + EWMA RTT/Jitter + 迟滞防震荡与降级机制（高丢包线路自动移出 ECMP，恢复后自动回归）。
@@ -134,6 +136,10 @@ mwan4 uci export-json                            # 导出为 JSON
 | `resilient_idle_timer_secs` | `30` | 弹性桶空闲迁移时间（秒，`1..3600`） |
 | `resilient_unbalanced_timer_secs` | `60` | 弹性桶失衡强制迁移时间（秒，`0..3600`，`0` 关闭） |
 | `multipath_hash_policy` | `l4` | `l4`（按连接分流，含 Linux 6.12+ `fields` 掩码 55）/ `l3` / `inner` |
+| `kmod_enabled` | `true` | 内核分流模块（`kmod-mwan4-sched`）总开关；`false` = 完全退回原生 ECMP |
+| `latency_fastlane` | `false` | 内核快车道：ICMP/DNS/NTP/SSH 固定最低 RTT 线路（不含 SIP/STUN） |
+| `game_affinity` | `true` | 游戏流量组黏性：主机 UDP anchor + 目的 IP pin；普通浏览/下载到其他目的不受影响 |
+| `game_affinity_ttl_secs` | `300` | anchor/pin 静默过期时间（秒，`30..3600`），由活动刷新 |
 | `weight_mode` | `static` | `static`（静态/按 `max_mbps`）/ `quality`（品质动态）/ `aggregate`（余量感知聚合分流） |
 | `load_aware` | `false` | 过载分流开关（开启时每条 WAN 需填 `max_mbps`） |
 | `probe_mode` | `tcp` | `tcp`（TCP SYN）或 `dns`（UDP RFC 1035 查询，支持每 WAN 覆写） |
@@ -191,6 +197,7 @@ unshare -Urn sh -c 'MWAN4_NETNS_TEST=1 cargo test --offline -- --ignored netns -
 3. **IPv6 分流**：未填写 `gateway6` 时 MWAN4 不接管 IPv6 路由；IPv6 Conntrack 不按 NAT 源 IP 清理。
 4. **`rp_filter` 建议**：多 WAN（尤其是使用策略分流或共用探针目标时）建议设为 loose 模式：`sysctl -w net.ipv4.conf.all.rp_filter=2`。
 5. **保留路由资源（请勿他用）**：路由表与规则优先级 `10000..10063`（探针）、`9000..9063`（策略分流）、路由协议标记 `proto 77`（`0x4D`），主表专属 metric `42760`（探针 `/32`）、`42761`（underlay `/32`）、`42762`（DNS `/32`）。
+6. **游戏流量组黏性（需 kmod v1.3.0+）**：以 LAN 主机的一条「游戏类 UDP 新流」（目的端口不在 `53/80/123/443`）为触发，建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。每个被游戏 UDP 流使用过的目的 IP 存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。普通 TCP 浏览/下载、QUIC、DNS 到其他目的仍按流分摊，不会整机固定。**既有连接绝不改派**——升级或切换后请重启一次游戏（或等待旧 conntrack 超时），让新流全部落到同一 WAN。UDP P2P / 视频也可能触发 anchor（只影响其 UDP 游戏类流，TCP 不受影响）；不需要时可关闭 `game_affinity`。
 
 ---
 

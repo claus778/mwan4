@@ -1347,6 +1347,22 @@ return view.extend({
 		o.default = 'l4';
 		o.rmempty = false;
 
+		o = s.taboption('advanced', form.Flag, 'kmod_enabled', _('Kernel Flow Scheduler'));
+		o.default = o.enabled;
+
+		o = s.taboption('advanced', form.Flag, 'latency_fastlane', _('Latency Fast Lane'));
+		o.default = o.disabled;
+		o.depends('kmod_enabled', '1');
+
+		o = s.taboption('advanced', form.Flag, 'game_affinity', _('Game Flow Affinity'));
+		o.default = o.enabled;
+		o.depends('kmod_enabled', '1');
+
+		o = s.taboption('advanced', form.Value, 'game_affinity_ttl_secs', _('Flow Affinity Hold Time (s)'));
+		o.datatype = 'range(30,3600)';
+		o.default = '300';
+		o.depends('game_affinity', '1');
+
 		o = s.taboption('advanced', form.Flag, 'load_aware', _('Load-aware Shifting'));
 		o.default = o.disabled;
 		o.depends('weight_mode', 'static');
