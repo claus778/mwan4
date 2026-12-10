@@ -1310,7 +1310,7 @@ impl RouteManager {
             seq,
             rule,
             RTM_NEWRULE,
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         );
         self.commit_rule_msg(
             &msg,
@@ -1448,7 +1448,7 @@ impl RouteManager {
             seq,
             rule,
             RTM_NEWRULE,
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         );
         self.commit_rule_msg(
             &msg,
