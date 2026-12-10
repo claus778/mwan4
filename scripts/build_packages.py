@@ -106,9 +106,9 @@ ARCH_TABLE: list[Arch] = [
         libc_dep="libc",
     ),
     Arch(
-        key="aarch64_cortex-a73",
+        key="aarch64_cortex-a73_neon-vfpv4",
         rust_target="aarch64-unknown-linux-musl",
-        apk_arch="aarch64_cortex-a73",
+        apk_arch="aarch64_cortex-a73_neon-vfpv4",
         libc_dep="libc",
     ),
     Arch(
