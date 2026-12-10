@@ -50,7 +50,7 @@ LUCI_I18N_PKG_NAME = "luci-i18n-mwan4-zh-cn"
 PKG_VERSION = "1.0.5"
 # 注意：apk 对「同版本替换（1.0.0-r1 -> 1.0.0-r1）」**不会执行 post-install 钩子**，
 # 只有真正的版本升级才会跑（实机验证）。所以只要二进位/脚本有变，就必须递增 release。
-APK_RELEASE = "r7"
+APK_RELEASE = "r8"
 
 # 新生成金钥的位元数 / 可接受的最小位元数
 KEY_SIZE = 2048
@@ -534,19 +534,6 @@ exit 0
 
 LUCI_POST_INSTALL = """#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-# This package is English-only. Older luci-app-mwan4 builds shipped the
-# Chinese .lmo themselves; remove those legacy files unless the dedicated
-# translation package is installed.
-has_i18n=0
-if command -v apk >/dev/null 2>&1 && apk info -e luci-i18n-mwan4-zh-cn >/dev/null 2>&1; then
-    has_i18n=1
-elif command -v opkg >/dev/null 2>&1 && opkg status luci-i18n-mwan4-zh-cn 2>/dev/null | grep -q "Status:.*installed"; then
-    has_i18n=1
-fi
-if [ "$has_i18n" -eq 0 ]; then
-    rm -f /usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo
-    rm -f /usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo
-fi
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache 2>/dev/null || true
 /etc/init.d/rpcd restart
 /etc/init.d/uhttpd restart 2>/dev/null || true
