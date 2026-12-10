@@ -6,8 +6,8 @@
 //! 3. 提供与 OpenWrt `uci` 语法一致的子命令：`show / get / set / add_list / del_list / delete / commit / validate / export-json`。
 
 use crate::config::{
-    DaemonConfig, DnsServer, EcmpMode, InterfaceConfig, MultipathHashPolicy, PolicyConfig,
-    ProbeMode, WeightMode,
+    DaemonConfig, EcmpMode, InterfaceConfig, MultipathHashPolicy, NftBalanceMode, PolicyConfig,
+    WeightMode,
 };
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -40,6 +40,12 @@ impl UciSection {
             UciEntry::Option(k, v) if k == key => Some(v.as_str()),
             _ => None,
         })
+    }
+
+    pub fn get_non_empty_option(&self, key: &str) -> Option<&str> {
+        self.get_option(key)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
     }
 
     pub fn get_list(&self, key: &str) -> Vec<String> {
@@ -131,7 +137,7 @@ pub struct UciDocument {
     pub sections: Vec<UciSection>,
 }
 
-/// 按 UCI 词法切分单行（支持单引号、双引号与 `#` 注释）。
+/// 按 UCI 词法切分单行（支持单引号、双引号、相邻引号拼接如 `'a'\''b'` 与 `#` 注释）。
 fn tokenize_uci_line(line: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut chars = line.chars().peekable();
@@ -144,39 +150,44 @@ fn tokenize_uci_line(line: &str) -> Result<Vec<String>, String> {
         if c == '#' {
             break;
         }
-        if c == '\'' || c == '"' {
-            let quote = c;
-            chars.next();
-            let mut buf = String::new();
-            let mut closed = false;
-            while let Some(ch) = chars.next() {
-                if ch == quote {
-                    closed = true;
-                    break;
-                }
-                if quote == '"' && ch == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        buf.push(escaped);
-                        continue;
+        let mut buf = String::new();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_whitespace() || ch == '#' {
+                break;
+            }
+            if ch == '\'' || ch == '"' {
+                let quote = ch;
+                chars.next();
+                let mut closed = false;
+                while let Some(qch) = chars.next() {
+                    if qch == quote {
+                        closed = true;
+                        break;
                     }
+                    if quote == '"' && qch == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            buf.push(escaped);
+                            continue;
+                        }
+                    }
+                    buf.push(qch);
                 }
-                buf.push(ch);
-            }
-            if !closed {
-                return Err(format!("unterminated quote in UCI line: {line}"));
-            }
-            tokens.push(buf);
-        } else {
-            let mut buf = String::new();
-            while let Some(&ch) = chars.peek() {
-                if ch.is_ascii_whitespace() || ch == '#' {
-                    break;
+                if !closed {
+                    return Err(format!("unterminated quote in UCI line: {line}"));
                 }
+            } else if ch == '\\' {
+                chars.next();
+                if let Some(escaped) = chars.next() {
+                    buf.push(escaped);
+                } else {
+                    buf.push('\\');
+                }
+            } else {
                 buf.push(ch);
                 chars.next();
             }
-            tokens.push(buf);
         }
+        tokens.push(buf);
     }
     Ok(tokens)
 }
@@ -404,94 +415,94 @@ impl UciDocument {
         cfg.policies.clear();
 
         if let Some(global) = self.sections.iter().find(|s| s.sec_type == "global") {
-            if let Some(v) = global.get_option("check_interval_ms") {
+            if let Some(v) = global.get_non_empty_option("check_interval_ms") {
                 cfg.check_interval_ms = v
                     .parse()
                     .map_err(|_| format!("global.check_interval_ms: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("probe_timeout_ms") {
+            if let Some(v) = global.get_non_empty_option("probe_timeout_ms") {
                 cfg.probe_timeout_ms = v
                     .parse()
                     .map_err(|_| format!("global.probe_timeout_ms: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("window_size") {
+            if let Some(v) = global.get_non_empty_option("window_size") {
                 cfg.window_size = v
                     .parse()
                     .map_err(|_| format!("global.window_size: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("loss_threshold_down") {
+            if let Some(v) = global.get_non_empty_option("loss_threshold_down") {
                 cfg.loss_threshold_down = v
                     .parse()
                     .map_err(|_| format!("global.loss_threshold_down: invalid number '{v}'"))?;
             }
-            if let Some(v) = global.get_option("degrade_loss_threshold") {
+            if let Some(v) = global.get_non_empty_option("degrade_loss_threshold") {
                 cfg.degrade_loss_threshold = v
                     .parse()
                     .map_err(|_| format!("global.degrade_loss_threshold: invalid number '{v}'"))?;
             }
-            if let Some(v) = global.get_option("degrade_hysteresis") {
+            if let Some(v) = global.get_non_empty_option("degrade_hysteresis") {
                 cfg.degrade_hysteresis = v
                     .parse()
                     .map_err(|_| format!("global.degrade_hysteresis: invalid number '{v}'"))?;
             }
-            if let Some(v) = global.get_option("degrade_exit_samples") {
+            if let Some(v) = global.get_non_empty_option("degrade_exit_samples") {
                 cfg.degrade_exit_samples = v
                     .parse()
                     .map_err(|_| format!("global.degrade_exit_samples: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("degrade_enter_samples") {
+            if let Some(v) = global.get_non_empty_option("degrade_enter_samples") {
                 cfg.degrade_enter_samples = v
                     .parse()
                     .map_err(|_| format!("global.degrade_enter_samples: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("degrade_min_out_samples") {
+            if let Some(v) = global.get_non_empty_option("degrade_min_out_samples") {
                 cfg.degrade_min_out_samples = v.parse().map_err(|_| {
                     format!("global.degrade_min_out_samples: invalid integer '{v}'")
                 })?;
             }
-            if let Some(v) = global.get_option("consecutive_fail_down") {
+            if let Some(v) = global.get_non_empty_option("consecutive_fail_down") {
                 cfg.consecutive_fail_down = v
                     .parse()
                     .map_err(|_| format!("global.consecutive_fail_down: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("recovery_success_count") {
+            if let Some(v) = global.get_non_empty_option("recovery_success_count") {
                 cfg.recovery_success_count = v
                     .parse()
                     .map_err(|_| format!("global.recovery_success_count: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("max_rtt_ms") {
+            if let Some(v) = global.get_non_empty_option("max_rtt_ms") {
                 cfg.max_rtt_ms = v
                     .parse()
                     .map_err(|_| format!("global.max_rtt_ms: invalid number '{v}'"))?;
             }
-            if let Some(v) = global.get_option("rtt_fail_count") {
+            if let Some(v) = global.get_non_empty_option("rtt_fail_count") {
                 cfg.rtt_fail_count = v
                     .parse()
                     .map_err(|_| format!("global.rtt_fail_count: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("route_priority") {
+            if let Some(v) = global.get_non_empty_option("route_priority") {
                 cfg.route_priority = v
                     .parse()
                     .map_err(|_| format!("global.route_priority: invalid integer '{v}'"))?;
             }
-            if let Some(v) = global.get_option("conntrack_flush_min_interval_ms") {
+            if let Some(v) = global.get_non_empty_option("conntrack_flush_min_interval_ms") {
                 cfg.conntrack_flush_min_interval_ms = v.parse().map_err(|_| {
                     format!("global.conntrack_flush_min_interval_ms: invalid integer '{v}'")
                 })?;
             }
             if let Some(v) = global
-                .get_option("flush_conntrack")
-                .or_else(|| global.get_option("flush_conntrack_on_down"))
+                .get_non_empty_option("flush_conntrack")
+                .or_else(|| global.get_non_empty_option("flush_conntrack_on_down"))
             {
                 cfg.flush_conntrack_on_down = parse_uci_bool(v)?;
             }
-            if let Some(v) = global.get_option("flush_conntrack_on_switch") {
+            if let Some(v) = global.get_non_empty_option("flush_conntrack_on_switch") {
                 cfg.flush_conntrack_on_switch = parse_uci_bool(v)?;
             }
-            if let Some(v) = global.get_option("remove_routes_on_exit") {
+            if let Some(v) = global.get_non_empty_option("remove_routes_on_exit") {
                 cfg.remove_routes_on_exit = parse_uci_bool(v)?;
             }
-            if let Some(v) = global.get_option("ecmp_mode") {
+            if let Some(v) = global.get_non_empty_option("ecmp_mode") {
                 cfg.ecmp_mode = match v {
                     "standard" => EcmpMode::Standard,
                     "auto" => EcmpMode::Auto,
@@ -503,18 +514,18 @@ impl UciDocument {
                     }
                 };
             }
-            if let Some(v) = global.get_option("resilient_idle_timer_secs") {
+            if let Some(v) = global.get_non_empty_option("resilient_idle_timer_secs") {
                 cfg.resilient_idle_timer_secs = v.parse().map_err(|_| {
                     format!("global.resilient_idle_timer_secs: invalid integer '{v}'")
                 })?;
             }
-            if let Some(v) = global.get_option("resilient_unbalanced_timer_secs") {
+            if let Some(v) = global.get_non_empty_option("resilient_unbalanced_timer_secs") {
                 cfg.resilient_unbalanced_timer_secs = v.parse().map_err(|_| {
                     format!("global.resilient_unbalanced_timer_secs: invalid integer '{v}'")
                 })?;
             }
             if let Some(v) = global.get_option("multipath_hash_policy") {
-                cfg.multipath_hash_policy = match v {
+                cfg.multipath_hash_policy = match v.trim() {
                     "" | "null" => None,
                     "l3" => Some(MultipathHashPolicy::L3),
                     "l4" => Some(MultipathHashPolicy::L4),
@@ -526,7 +537,7 @@ impl UciDocument {
                     }
                 };
             }
-            if let Some(v) = global.get_option("weight_mode") {
+            if let Some(v) = global.get_non_empty_option("weight_mode") {
                 cfg.weight_mode = match v {
                     "static" => WeightMode::Static,
                     "quality" => WeightMode::Quality,
@@ -538,228 +549,305 @@ impl UciDocument {
                     }
                 };
             }
-            if let Some(v) = global.get_option("dynamic_weight_interval_ms") {
+            if let Some(v) = global.get_non_empty_option("dynamic_weight_interval_ms") {
                 cfg.dynamic_weight_interval_ms = v.parse().map_err(|_| {
                     format!("global.dynamic_weight_interval_ms: invalid integer '{v}'")
                 })?;
             }
-            if let Some(v) = global.get_option("dynamic_weight_min_ratio") {
+            if let Some(v) = global.get_non_empty_option("dynamic_weight_min_ratio") {
                 cfg.dynamic_weight_min_ratio = v.parse().map_err(|_| {
                     format!("global.dynamic_weight_min_ratio: invalid number '{v}'")
                 })?;
             }
-            if let Some(v) = global.get_option("load_aware") {
+            if let Some(v) = global.get_non_empty_option("load_aware") {
                 cfg.load_aware = parse_uci_bool(v)?;
             }
-            if let Some(v) = global.get_option("load_target_ratio") {
+            if let Some(v) = global.get_non_empty_option("load_target_ratio") {
                 cfg.load_target_ratio = v
                     .parse()
                     .map_err(|_| format!("global.load_target_ratio: invalid number '{v}'"))?;
             }
-            if let Some(v) = global.get_option("load_recover_ratio") {
+            if let Some(v) = global.get_non_empty_option("load_recover_ratio") {
                 cfg.load_recover_ratio = v
                     .parse()
                     .map_err(|_| format!("global.load_recover_ratio: invalid number '{v}'"))?;
             }
-            if let Some(v) = global.get_option("allow_dynamic_weights_on_standard") {
+            if let Some(v) = global.get_non_empty_option("allow_dynamic_weights_on_standard") {
                 cfg.allow_dynamic_weights_on_standard = parse_uci_bool(v)?;
             }
-            if let Some(v) = global.get_option("kmod_enabled") {
-                cfg.kmod_enabled = parse_uci_bool(v)?;
+            if let Some(v) = global.get_non_empty_option("nft_enabled") {
+                cfg.nft_enabled = parse_uci_bool(v)?;
             }
-            if let Some(v) = global.get_option("latency_fastlane") {
-                cfg.latency_fastlane = parse_uci_bool(v)?;
-            }
-            if let Some(v) = global.get_option("game_affinity") {
-                cfg.game_affinity = parse_uci_bool(v)?;
-            }
-            if let Some(v) = global.get_option("game_affinity_ttl_secs") {
-                cfg.game_affinity_ttl_secs = v
-                    .parse()
-                    .map_err(|_| format!("global.game_affinity_ttl_secs: invalid number '{v}'"))?;
-            }
-            if let Some(v) = global.get_option("probe_mode") {
-                cfg.probe_mode = match v {
-                    "tcp" => ProbeMode::Tcp,
-                    "dns" => ProbeMode::Dns,
+            if let Some(v) = global.get_non_empty_option("nft_balance_mode") {
+                cfg.nft_balance_mode = match v {
+                    "flow" => NftBalanceMode::Flow,
+                    "src_dst" => NftBalanceMode::SrcDst,
                     other => {
                         return Err(format!(
-                            "global.probe_mode: invalid '{other}' (expected tcp / dns)"
+                            "global.nft_balance_mode: invalid '{other}' (expected flow / src_dst)"
                         ));
                     }
                 };
             }
-            if let Some(v) = global.get_option("dns_probe_domain") {
-                cfg.dns_probe_domain = v.to_string();
+        }
+
+        let mut disabled_ifaces: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        for (idx, sec) in self.sections.iter().enumerate() {
+            if sec.sec_type != "interface" {
+                continue;
             }
-            if let Some(v) = global.get_option("dns_listen_addr") {
-                cfg.dns_listen_addr = v.to_string();
+            let sec_label = sec.effective_name(idx);
+            let name = sec
+                .get_non_empty_option("name")
+                .map(str::to_string)
+                .or_else(|| sec.name.clone())
+                .ok_or_else(|| format!("interface '{sec_label}' requires 'name'"))?;
+            if let Some(en) = sec.get_non_empty_option("enabled") {
+                if !parse_uci_bool(en)? {
+                    disabled_ifaces.insert(name);
+                    if let Some(sec_name) = &sec.name {
+                        disabled_ifaces.insert(sec_name.clone());
+                    }
+                    continue;
+                }
             }
-            if let Some(v) = global.get_option("dns_listen_port") {
-                cfg.dns_listen_port = v
+            let gateway: Option<Ipv4Addr> = match sec.get_non_empty_option("gateway") {
+                None | Some("0.0.0.0") => None,
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("interface '{name}': invalid gateway '{v}'"))?,
+                ),
+            };
+            let gateway6: Option<Ipv6Addr> = match sec.get_non_empty_option("gateway6") {
+                None | Some("::") => None,
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("interface '{name}': invalid gateway6 '{v}'"))?,
+                ),
+            };
+            let metric: u32 = match sec.get_non_empty_option("metric") {
+                Some(v) => v
                     .parse()
-                    .map_err(|_| format!("global.dns_listen_port: invalid port '{v}'"))?;
-            }
-            if let Some(v) = global.get_option("dns_forward_timeout_ms") {
-                cfg.dns_forward_timeout_ms = v
+                    .map_err(|_| format!("interface '{name}': invalid metric '{v}'"))?,
+                None => 10,
+            };
+            let weight: u32 = match sec.get_non_empty_option("weight") {
+                Some(v) => v
                     .parse()
-                    .map_err(|_| format!("global.dns_forward_timeout_ms: invalid integer '{v}'"))?;
-            }
-            if let Some(v) = global.get_option("dns_resolv_file") {
-                cfg.dns_resolv_file = if v.is_empty() {
-                    None
-                } else {
-                    Some(v.to_string())
-                };
-            }
+                    .map_err(|_| format!("interface '{name}': invalid weight '{v}'"))?,
+                None => 1,
+            };
+            let max_mbps: Option<f64> = match sec
+                .get_non_empty_option("max_mbps")
+                .or_else(|| sec.get_non_empty_option("down_mbps"))
+            {
+                None => None,
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("interface '{name}': invalid max_mbps '{v}'"))?,
+                ),
+            };
+            let up_mbps: Option<f64> = match sec.get_non_empty_option("up_mbps") {
+                None => None,
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("interface '{name}': invalid up_mbps '{v}'"))?,
+                ),
+            };
+            let raw_targets: Vec<String> = sec
+                .get_list("probe_targets")
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let probe_targets: Vec<SocketAddr> = if raw_targets.is_empty() {
+                vec![
+                    "223.5.5.5:53".parse().unwrap(),
+                    "114.114.114.114:53".parse().unwrap(),
+                ]
+            } else {
+                raw_targets
+                    .iter()
+                    .map(|t| {
+                        t.parse()
+                            .map_err(|_| format!("interface '{name}': invalid probe target '{t}'"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let underlay_targets: Vec<Ipv4Addr> = sec
+                .get_list("underlay_targets")
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|u| {
+                    u.parse()
+                        .map_err(|_| format!("interface '{name}': invalid underlay target '{u}'"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            cfg.interfaces.push(InterfaceConfig {
+                name,
+                gateway,
+                gateway6,
+                metric,
+                weight,
+                max_mbps,
+                up_mbps,
+                probe_targets,
+                underlay_targets,
+                extra: Default::default(),
+            });
         }
 
         for (idx, sec) in self.sections.iter().enumerate() {
-            match sec.sec_type.as_str() {
-                "interface" => {
-                    if let Some(en) = sec.get_option("enabled") {
-                        if !parse_uci_bool(en)? {
-                            continue;
-                        }
-                    }
-                    let sec_label = sec.effective_name(idx);
-                    let name = sec
-                        .get_option("name")
-                        .map(str::to_string)
-                        .or_else(|| sec.name.clone())
-                        .ok_or_else(|| format!("interface '{sec_label}' requires 'name'"))?;
-                    let gateway: Option<Ipv4Addr> =
-                        match sec.get_option("gateway") {
-                            None | Some("") | Some("0.0.0.0") => None,
-                            Some(v) => Some(v.parse().map_err(|_| {
-                                format!("interface '{name}': invalid gateway '{v}'")
-                            })?),
-                        };
-                    let gateway6: Option<Ipv6Addr> =
-                        match sec.get_option("gateway6") {
-                            None | Some("") | Some("::") => None,
-                            Some(v) => Some(v.parse().map_err(|_| {
-                                format!("interface '{name}': invalid gateway6 '{v}'")
-                            })?),
-                        };
-                    let metric: u32 = match sec.get_option("metric") {
-                        Some(v) => v
-                            .parse()
-                            .map_err(|_| format!("interface '{name}': invalid metric '{v}'"))?,
-                        None => 10,
-                    };
-                    let weight: u32 = match sec.get_option("weight") {
-                        Some(v) => v
-                            .parse()
-                            .map_err(|_| format!("interface '{name}': invalid weight '{v}'"))?,
-                        None => 1,
-                    };
-                    let max_mbps: Option<f64> =
-                        match sec
-                            .get_option("max_mbps")
-                            .or_else(|| sec.get_option("down_mbps"))
-                        {
-                            None | Some("") => None,
-                            Some(v) => Some(v.parse().map_err(|_| {
-                                format!("interface '{name}': invalid max_mbps '{v}'")
-                            })?),
-                        };
-                    let up_mbps: Option<f64> =
-                        match sec.get_option("up_mbps") {
-                            None | Some("") => None,
-                            Some(v) => Some(v.parse().map_err(|_| {
-                                format!("interface '{name}': invalid up_mbps '{v}'")
-                            })?),
-                        };
-                    let probe_mode: Option<ProbeMode> = match sec.get_option("probe_mode") {
-                        None | Some("") => None,
-                        Some("tcp") => Some(ProbeMode::Tcp),
-                        Some("dns") => Some(ProbeMode::Dns),
-                        Some(other) => {
-                            return Err(format!(
-                                "interface '{name}': invalid probe_mode '{other}'"
-                            ));
-                        }
-                    };
-                    let raw_targets = sec.get_list("probe_targets");
-                    let probe_targets: Vec<SocketAddr> = if raw_targets.is_empty() {
-                        vec![
-                            "223.5.5.5:53".parse().unwrap(),
-                            "114.114.114.114:53".parse().unwrap(),
-                        ]
-                    } else {
-                        raw_targets
-                            .iter()
-                            .map(|t| {
-                                t.parse().map_err(|_| {
-                                    format!("interface '{name}': invalid probe target '{t}'")
-                                })
-                            })
-                            .collect::<Result<Vec<_>, _>>()?
-                    };
-                    let dns_servers: Vec<DnsServer> = sec
-                        .get_list("dns_servers")
-                        .iter()
-                        .map(|d| d.parse().map_err(|e| format!("interface '{name}': {e}")))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let underlay_targets: Vec<Ipv4Addr> = sec
-                        .get_list("underlay_targets")
-                        .iter()
-                        .map(|u| {
-                            u.parse().map_err(|_| {
-                                format!("interface '{name}': invalid underlay target '{u}'")
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    cfg.interfaces.push(InterfaceConfig {
-                        name,
-                        gateway,
-                        gateway6,
-                        metric,
-                        weight,
-                        max_mbps,
-                        up_mbps,
-                        probe_targets,
-                        probe_mode,
-                        dns_servers,
-                        underlay_targets,
-                        extra: Default::default(),
-                    });
-                }
-                "policy" => {
-                    let sec_label = sec.effective_name(idx);
-                    let name = sec
-                        .get_option("name")
-                        .map(str::to_string)
-                        .or_else(|| sec.name.clone())
-                        .unwrap_or(sec_label);
-                    let interface = sec
-                        .get_option("interface")
-                        .map(str::to_string)
-                        .ok_or_else(|| format!("policy '{name}' requires 'interface'"))?;
-                    let priority: Option<u32> = match sec.get_option("priority") {
-                        None | Some("") => None,
-                        Some(v) => Some(
-                            v.parse()
-                                .map_err(|_| format!("policy '{name}': invalid priority '{v}'"))?,
-                        ),
-                    };
-                    cfg.policies.push(PolicyConfig {
-                        name,
-                        source: sec.get_list("source"),
-                        destination: sec.get_list("destination"),
-                        interface,
-                        priority,
-                        extra: Default::default(),
-                    });
-                }
-                _ => {}
+            if sec.sec_type != "policy" {
+                continue;
             }
+            let sec_label = sec.effective_name(idx);
+            let name = sec
+                .get_non_empty_option("name")
+                .map(str::to_string)
+                .or_else(|| sec.name.clone())
+                .unwrap_or(sec_label);
+            let interface = sec
+                .get_non_empty_option("interface")
+                .map(str::to_string)
+                .ok_or_else(|| format!("policy '{name}' requires 'interface'"))?;
+            // 目标 WAN 被暂时禁用时跳过该策略，避免仅关闭一条 WAN 就导致整个守护进程配置校验失败而退出。
+            if disabled_ifaces.contains(&interface)
+                && !cfg.interfaces.iter().any(|i| i.name == interface)
+            {
+                log::warn!(
+                    "Policy '{name}' targets disabled interface '{interface}'; skipping policy until interface is re-enabled"
+                );
+                continue;
+            }
+            let priority: Option<u32> = match sec.get_non_empty_option("priority") {
+                None => None,
+                Some(v) => Some(
+                    v.parse()
+                        .map_err(|_| format!("policy '{name}': invalid priority '{v}'"))?,
+                ),
+            };
+            let source: Vec<String> = sec
+                .get_list("source")
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let destination: Vec<String> = sec
+                .get_list("destination")
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            cfg.policies.push(PolicyConfig {
+                name,
+                source,
+                destination,
+                interface,
+                priority,
+                extra: Default::default(),
+            });
         }
 
         Ok(cfg)
     }
+}
+
+pub const DEFAULT_NETWORK_UCI_PATH: &str = "/etc/config/network";
+
+/// 从 OpenWrt `/etc/config/network` 解析出的逻辑接口映射结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenWrtNetworkInfo {
+    /// 对应的 Linux 内核网络设备名（例如 `lan1`、`pppoe-wan1`、`eth0.100`）
+    pub device: String,
+    /// 若 `/etc/config/network` 中配置了静态 IPv4 网关，作为未填 gateway 时的兜底
+    pub gateway: Option<Ipv4Addr>,
+}
+
+/// 从已解析的 `/etc/config/network` UCI 文档将 OpenWrt 逻辑接口名（如 `wan1`）解析为实际 Linux netdev（如 `lan1` 或 `pppoe-wan1`）。
+pub fn resolve_openwrt_network_from_doc(
+    doc: &UciDocument,
+    logical_name: &str,
+) -> Option<OpenWrtNetworkInfo> {
+    let mut visited = std::collections::HashSet::new();
+    let mut current = logical_name.trim().to_string();
+    let mut static_gw: Option<Ipv4Addr> = None;
+
+    for _ in 0..4 {
+        if current.is_empty() || !visited.insert(current.clone()) {
+            return None;
+        }
+        let sec = doc
+            .sections
+            .iter()
+            .find(|s| s.sec_type == "interface" && s.name.as_deref() == Some(current.as_str()))?;
+
+        if static_gw.is_none() {
+            if let Some(gw_str) = sec.get_non_empty_option("gateway") {
+                if let Ok(ip) = gw_str.parse::<Ipv4Addr>() {
+                    if !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                    {
+                        static_gw = Some(ip);
+                    }
+                }
+            }
+        }
+
+        let proto = sec
+            .get_non_empty_option("proto")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let l3_dev = match proto.as_str() {
+            "pppoe" => Some(format!("pppoe-{current}")),
+            "ppp" => Some(format!("ppp-{current}")),
+            "pppoa" => Some(format!("pppoa-{current}")),
+            "pptp" => Some(format!("pptp-{current}")),
+            "l2tp" => Some(format!("l2tp-{current}")),
+            "3g" => Some(format!("3g-{current}")),
+            "wireguard" => Some(current.clone()),
+            _ => None,
+        };
+        if let Some(dev) = l3_dev {
+            if !dev.is_empty() && dev.len() <= crate::config::MAX_IFNAME_LEN {
+                return Some(OpenWrtNetworkInfo {
+                    device: dev,
+                    gateway: static_gw,
+                });
+            }
+            return None;
+        }
+
+        let raw_dev = sec
+            .get_non_empty_option("device")
+            .or_else(|| sec.get_non_empty_option("ifname"))?;
+        let first = raw_dev.split_whitespace().next()?;
+        if let Some(alias) = first.strip_prefix('@') {
+            current = alias.to_string();
+            continue;
+        }
+        if first.len() <= crate::config::MAX_IFNAME_LEN {
+            return Some(OpenWrtNetworkInfo {
+                device: first.to_string(),
+                gateway: static_gw,
+            });
+        }
+        return None;
+    }
+    None
+}
+
+/// 读取 OpenWrt `/etc/config/network`，将逻辑接口名（如 `wan1`）解析为实际 Linux netdev（如 `lan1`）。
+pub fn resolve_openwrt_interface(logical_name: &str) -> Option<OpenWrtNetworkInfo> {
+    let doc = UciDocument::load_file(DEFAULT_NETWORK_UCI_PATH).ok()?;
+    resolve_openwrt_network_from_doc(&doc, logical_name)
 }
 
 fn split_uci_path(raw: &str) -> Result<(&str, Option<&str>), String> {
@@ -801,11 +889,9 @@ COMMANDS:
 EXAMPLES:
     {bin_name} uci show
     {bin_name} uci set global.weight_mode=aggregate
-    {bin_name} uci set global.dns_listen_port=5354
-    {bin_name} uci set global.kmod_enabled=0
-    {bin_name} uci set global.latency_fastlane=1
-    {bin_name} uci set global.game_affinity=0
-    {bin_name} uci add_list wan1.dns_servers=202.96.128.86
+    {bin_name} uci set global.nft_enabled=1
+    {bin_name} uci set global.nft_balance_mode=flow
+    {bin_name} uci add_list wan1.probe_targets=223.5.5.5:53
     {bin_name} uci validate
 "#
     );
@@ -1013,7 +1099,6 @@ mod tests {
 config global 'global'
 	option enabled '1'
 	option weight_mode 'aggregate'
-	option dns_listen_port '5354'
 	option resilient_idle_timer_secs '20'
 
 config interface 'wan1'
@@ -1022,32 +1107,31 @@ config interface 'wan1'
 	option metric '10'
 	option max_mbps '300'
 	list probe_targets '223.5.5.5:53'
-	list dns_servers '202.96.128.86'
 
 config interface 'wan2'
 	option name 'wan2'
 	option metric '10'
 	option max_mbps '200'
 	list probe_targets '114.114.114.114:53'
-	list dns_servers '221.6.4.66:5353'
 "#;
         let mut doc = UciDocument::parse(sample).unwrap();
         let cfg = doc.to_daemon_config().unwrap();
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.weight_mode, WeightMode::Aggregate);
-        assert_eq!(cfg.dns_listen_port, 5354);
         assert_eq!(cfg.resilient_idle_timer_secs, 20);
         assert_eq!(cfg.interfaces[1].gateway, None);
-        assert_eq!(cfg.interfaces[1].dns_servers[0].port, 5353);
 
         let w1 = doc.find_section_idx("wan1").unwrap();
-        doc.sections[w1].add_list("dns_servers", "223.5.5.5".into());
+        doc.sections[w1].add_list("probe_targets", "1.1.1.1:53".into());
         assert_eq!(
-            doc.sections[w1].get_list("dns_servers"),
-            vec!["202.96.128.86", "223.5.5.5"]
+            doc.sections[w1].get_list("probe_targets"),
+            vec!["223.5.5.5:53", "1.1.1.1:53"]
         );
-        assert!(doc.sections[w1].del_list("dns_servers", "202.96.128.86"));
-        assert_eq!(doc.sections[w1].get_list("dns_servers"), vec!["223.5.5.5"]);
+        assert!(doc.sections[w1].del_list("probe_targets", "223.5.5.5:53"));
+        assert_eq!(
+            doc.sections[w1].get_list("probe_targets"),
+            vec!["1.1.1.1:53"]
+        );
 
         let serialized = doc.serialize();
         let reparsed = UciDocument::parse(&serialized).unwrap();
@@ -1057,5 +1141,118 @@ config interface 'wan2'
             .format_show(Some("mwan4.global.weight_mode"))
             .unwrap();
         assert_eq!(show.trim(), "mwan4.global.weight_mode='aggregate'");
+    }
+
+    #[test]
+    fn test_tokenize_uci_escaped_single_quote_roundtrip() {
+        let mut doc = UciDocument::default();
+        doc.sections.push(UciSection {
+            sec_type: "policy".into(),
+            name: Some("p1".into()),
+            entries: vec![UciEntry::Option("name".into(), "alice's wan".into())],
+        });
+        let text = doc.serialize();
+        let reparsed = UciDocument::parse(&text).unwrap();
+        assert_eq!(reparsed.sections[0].get_option("name"), Some("alice's wan"));
+    }
+
+    #[test]
+    fn test_resolve_openwrt_network_interfaces() {
+        let net_uci = r#"
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+
+config interface 'wan1'
+	option device 'lan1'
+	option proto 'dhcp'
+
+config interface 'wan2'
+	option device 'lan2'
+	option proto 'pppoe'
+
+config interface 'wan3'
+	option ifname 'eth0.100'
+	option proto 'static'
+	option gateway '10.0.0.1'
+
+config interface 'wan1_alias'
+	option device '@wan1'
+	option proto 'dhcpv6'
+
+config interface 'loop_a'
+	option device '@loop_b'
+	option proto 'dhcp'
+
+config interface 'loop_b'
+	option device '@loop_a'
+	option proto 'dhcp'
+"#;
+        let doc = UciDocument::parse(net_uci).unwrap();
+
+        assert_eq!(
+            resolve_openwrt_network_from_doc(&doc, "wan1"),
+            Some(OpenWrtNetworkInfo {
+                device: "lan1".into(),
+                gateway: None,
+            })
+        );
+        assert_eq!(
+            resolve_openwrt_network_from_doc(&doc, "wan2"),
+            Some(OpenWrtNetworkInfo {
+                device: "pppoe-wan2".into(),
+                gateway: None,
+            })
+        );
+        assert_eq!(
+            resolve_openwrt_network_from_doc(&doc, "wan3"),
+            Some(OpenWrtNetworkInfo {
+                device: "eth0.100".into(),
+                gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            })
+        );
+        assert_eq!(
+            resolve_openwrt_network_from_doc(&doc, "wan1_alias"),
+            Some(OpenWrtNetworkInfo {
+                device: "lan1".into(),
+                gateway: None,
+            })
+        );
+        assert_eq!(resolve_openwrt_network_from_doc(&doc, "loop_a"), None);
+        assert_eq!(resolve_openwrt_network_from_doc(&doc, "missing"), None);
+    }
+
+    #[test]
+    fn test_uci_blank_options_and_disabled_policy_target() {
+        let sample = r#"
+config global 'global'
+	option check_interval_ms ''
+	option max_rtt_ms ''
+
+config interface 'wan1'
+	option enabled '1'
+	option name 'lan1'
+	option gateway ''
+	option metric ''
+	option weight ''
+
+config interface 'wan2'
+	option enabled '0'
+	option name 'lan2'
+
+config policy 'guest'
+	option name 'guest'
+	list source '192.168.3.0/24'
+	option interface 'lan2'
+"#;
+        let doc = UciDocument::parse(sample).unwrap();
+        let cfg = doc.to_daemon_config().unwrap();
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        assert_eq!(cfg.interfaces.len(), 1);
+        assert_eq!(cfg.interfaces[0].name, "lan1");
+        assert!(
+            cfg.policies.is_empty(),
+            "policy targeting disabled interface should be skipped"
+        );
     }
 }

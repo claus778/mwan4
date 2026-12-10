@@ -12,31 +12,19 @@
   "recovery_success_count": 3,
   "max_rtt_ms": 1500.0,
   "rtt_fail_count": 3,
-  "_probe_mode_comment": "tcp / dns（UDP DNS 探测）",
-  "probe_mode": "tcp",
-  "dns_probe_domain": "baidu.com",
-  "_dns_listen_comment": "可选内置多线 UDP DNS 转发器：dns_listen_port=0 关闭，设如 5354 供第三方 DNS 软件作上游",
-  "dns_listen_addr": "127.0.0.1",
-  "dns_listen_port": 0,
-  "dns_forward_timeout_ms": 2000,
-  "dns_resolv_file": null,
   "flush_conntrack_on_down": true,
   "flush_conntrack_on_switch": true,
   "route_priority": 0,
   "remove_routes_on_exit": false,
   "ecmp_mode": "auto",
   "resilient_idle_timer_secs": 30,
-  "resilient_unbalanced_timer_secs": 60,
-  "_ecmp_mode_comment": "standard / auto / resilient；预设 auto（OpenWrt 25+ / Linux 6.12+ 240 弹性桶，30 秒空闲迁移 + 60 秒失衡强平衡）",
+  "resilient_unbalanced_timer_secs": 0,
+  "_ecmp_mode_comment": "standard / auto / resilient；预设 auto（弹性桶仅迁移空闲桶，unbalanced_timer=0 绝不强踢活跃连接）",
   "_multipath_hash_policy_comment": "l3 / l4 / inner；预设 l4（按连线分散）。l3 会让同一个目的 IP 的连线全挤一条 WAN；null = 不写入内核",
-  "_kmod_enabled_comment": "实验性内核分流模块（kmod-mwan4-sched）总开关；预设 false，保持原生 ECMP。per-flow fwmark 对 UDP 游戏/NAT 打洞会断流，不建议开启",
-  "kmod_enabled": false,
-  "_latency_fastlane_comment": "内核快车道（ICMP/DNS/NTP/SSH → 最低 RTT，不含 SIP/STUN）；预设 false，避免拆散多流应用的信令/发现流",
-  "latency_fastlane": false,
-  "_game_affinity_comment": "游戏流量组黏性：游戏 UDP 新流建立主机 anchor，所有游戏 UDP 流（含多服务器）固定同一 WAN；每个游戏目的 IP 的 TCP/UDP 新流也走同一 WAN。普通浏览/下载到其他目的不受影响；预设 true",
-  "game_affinity": true,
-  "_game_affinity_ttl_secs_comment": "anchor/pin 静默过期时间（秒，30 ~ 3600），由活动刷新",
-  "game_affinity_ttl_secs": 300,
+  "_nft_enabled_comment": "极简 nftables 首包 ct mark + 单路径独立表总开关；预设 true，原生兼容高通 NSS/ECM 硬件加速，关闭则使用纯 FIB ECMP（适配 MTK PPE）",
+  "nft_enabled": true,
+  "_nft_balance_mode_comment": "nftables 首包选路模式：flow（默认，SWRR 交错加权轮询）/ src_dst（无状态源+目的 IP 哈希）",
+  "nft_balance_mode": "flow",
   "_weight_mode_comment": "static（固定）/ quality（品质动态）/ aggregate（余量感知聚合分流，按空闲带宽+品质平滑分摊多连接）",
   "weight_mode": "static",
   "dynamic_weight_interval_ms": 10000,
@@ -74,9 +62,7 @@
       "probe_targets": [
         "223.5.5.5:53",
         "114.114.114.114:53"
-      ],
-      "_dns_servers_comment": "选填：将该 WAN 专属运营商 DNS 钉到本出口（主表 /32 metric 42762），不影响第三方 DNS 软件；留空 = 不启用",
-      "dns_servers": []
+      ]
     },
     {
       "name": "wan2",
@@ -88,9 +74,7 @@
       "probe_targets": [
         "223.5.5.5:53",
         "114.114.114.114:53"
-      ],
-      "_dns_servers_comment": "选填：将该 WAN 专属运营商 DNS 钉到本出口（主表 /32 metric 42762），不影响第三方 DNS 软件；留空 = 不启用",
-      "dns_servers": []
+      ]
     },
     {
       "_comment": "隧道型 WAN（VXLAN/WireGuard）填 underlay_targets，避免封装封包走 ECMP 自环",

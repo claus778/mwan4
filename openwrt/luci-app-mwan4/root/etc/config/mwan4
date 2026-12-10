@@ -15,38 +15,21 @@ config global 'global'
 	option recovery_success_count '3'
 	option max_rtt_ms '1500'
 	option rtt_fail_count '3'
-	# 探测协议：tcp（默认 TCP SYN，带高优先级与 DSCP）/ dns（真实 UDP DNS 查询，不占本地 53 端口）
-	option probe_mode 'tcp'
-	option dns_probe_domain 'baidu.com'
-	# 内置多线 UDP DNS 转发端口（0 = 关闭，不占本地 53 端口；可设独立端口如 5354 供第三方 DNS 作上游）
-	option dns_listen_addr '127.0.0.1'
-	option dns_listen_port '0'
-	option dns_forward_timeout_ms '2000'
-	# 可选：将健康 WAN 的 dns_servers 导出到独立文件（留空 = 不写入）
-	# option dns_resolv_file '/tmp/mwan4_resolv.conf'
 	option flush_conntrack '1'
 	# 成员退出 ECMP 时立即清理离开线路的既有 NAT conntrack，避免残留连线触发 uRPF 丢包断流（保留存活线路连接）
 	option flush_conntrack_on_switch '1'
-	# 退出时是否删掉 mwan4 下发的预设路由。预设 0（保留），否则服务重启/升级窗口内整台路由器没有预设路由
+	# 退出时是否删掉 mwan4 下发的转发规则与预设路由。预设 0（保留），重启/升级/直接结束 mwan4 不断网不断流
 	option remove_routes_on_exit '0'
-	# OpenWrt 25+ (Linux 6.12+) 原生 Resilient Nexthop Group：240 弹性桶均分且保留活跃连接不断线
+	# ECMP 兜底路由模式（auto 优先 Resilient Nexthop Group；不强制踢活跃桶，unbalanced_timer 默认 0）
 	option ecmp_mode 'auto'
 	option resilient_idle_timer_secs '30'
-	option resilient_unbalanced_timer_secs '60'
+	option resilient_unbalanced_timer_secs '0'
 	# 多路径哈希策略（默认 l4）：l4 按五元组散列避免同目的 IP 连线全挤单线
 	option multipath_hash_policy 'l4'
-	# 内核分流模块（kmod-mwan4-sched）总开关：预设 0（原生 ECMP，游戏/语音/联机最稳）。
-	# 只有显式改成 1 才会让内核用 per-flow fwmark 接管；该路径对 UDP 游戏流可能断流，不建议日常启用。
-	option kmod_enabled '0'
-	# 内核快车道（预设 0 关闭）：1 = 把 ICMP/DNS/NTP/SSH 固定到最低 RTT 线路。
-	# 刻意不包含 SIP/STUN：它们是多流应用的信令/发现流，和数据流分处不同 WAN 会破坏 NAT 打洞。
-	option latency_fastlane '0'
-	# 游戏流量组黏性（预设 1）：游戏类 UDP 新流建立主机 anchor，其后续游戏 UDP 流（含多服务器）
-	# 固定同一 WAN；每个被游戏 UDP 使用过的目的 IP 存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。
-	# 普通浏览/下载到其他目的不受影响。需 kmod-mwan4-sched v1.3.0+。
-	option game_affinity '1'
-	# anchor/pin 静默过期时间（秒，30 ~ 3600），由活动刷新。
-	option game_affinity_ttl_secs '300'
+	# 极简 nftables 首包 ct mark + 单路径独立表分流（默认 1，原生兼容高通 NSS/ECM 硬件加速；关闭则退回纯原生 FIB ECMP）
+	option nft_enabled '1'
+	# nftables 新连接首包选路模式：flow（默认，交错加权轮询 SWRR）/ src_dst（无状态源+目的 IP 哈希）
+	option nft_balance_mode 'flow'
 	# 负载感知分流：依实测速率 vs 每条 interface 容量下修过载线权重；启用时每条 interface 必须填 max_mbps
 	option load_aware '0'
 	option load_target_ratio '0.80'
@@ -64,8 +47,6 @@ config interface 'wan1'
 	option weight '1'
 	# gateway 留空或删掉时：PPPoE/WireGuard 自动使用无网关路由，DHCP/以太网 WAN 自动从内核主表探测网关
 	# 该线最大频宽（Mbps）：设定后 ECMP 基准权重 ∝ 最大频宽，也作 LAN 下载容量；up_mbps 为 LAN 上传方向（未填沿用 max）
-	# 专属上游 DNS（选填）：健康时自动写主表 /32 固定走该 WAN 出口，防止第三方 DNS 软件走错运营商线路；留空 = 不干预
-	# list dns_servers '202.96.128.86'
 	list probe_targets '223.5.5.5:53'
 	list probe_targets '114.114.114.114:53'
 

@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::str::FromStr;
 
 /// ECMP 权重上限：resilient 的 nexthop_grp.weight 在 Linux < 6.9 只允许 ≤ 254，设 256 会让 RTM_NEWNEXTHOP 回 EINVAL。
 pub const MAX_WEIGHT: u32 = 255;
@@ -110,94 +108,33 @@ impl HashField {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ProbeMode {
-    /// TCP SYN 握手探测（预设，兼容任何 TCP 端口，穿透力强）。
+#[serde(rename_all = "snake_case")]
+pub enum NftBalanceMode {
+    /// 按连接首包交错加权轮询（`numgen inc` SWRR，默认；每个连接由 `ct mark` 终生锁定单 WAN）
     #[default]
-    Tcp,
-    /// 真实 UDP DNS 查询探测（发标准 A 记录查询并校验应答，识别 TCP 假通 / 劫持，不占本地 53 端口）。
-    Dns,
+    Flow,
+    /// 无状态按（源 IP + 目的 IP）哈希（`jhash`，同源+目的会话走同一 WAN，零有状态缓存）
+    SrcDst,
 }
 
-impl ProbeMode {
+impl NftBalanceMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Tcp => "tcp",
-            Self::Dns => "dns",
+            Self::Flow => "flow",
+            Self::SrcDst => "src_dst",
         }
     }
 }
 
-/// 每 WAN 上游 DNS 服务器地址：支持裸 IPv4（默认端口 53）或 `IP:Port`（如 `202.96.128.86` / `1.2.3.4:5353`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DnsServer {
-    pub ip: Ipv4Addr,
-    pub port: u16,
-}
-
-impl DnsServer {
-    pub const DEFAULT_PORT: u16 = 53;
-
-    #[cfg(test)]
-    pub fn new(ip: Ipv4Addr, port: u16) -> Self {
-        Self { ip, port }
-    }
-
-    pub fn socket_addr(self) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(self.ip, self.port))
-    }
-}
-
-impl fmt::Display for DnsServer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.port == Self::DEFAULT_PORT {
-            write!(f, "{}", self.ip)
-        } else {
-            write!(f, "{}:{}", self.ip, self.port)
-        }
-    }
-}
-
-impl FromStr for DnsServer {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let s = raw.trim();
-        if let Some((ip_str, port_str)) = s.rsplit_once(':') {
-            let ip: Ipv4Addr = ip_str
-                .parse()
-                .map_err(|_| format!("'{raw}' has an invalid IPv4 address"))?;
-            let port: u16 = port_str
-                .parse()
-                .map_err(|_| format!("'{raw}' has an invalid port"))?;
-            if port == 0 {
-                return Err(format!("'{raw}' port must be within 1 ~ 65535"));
-            }
-            Ok(Self { ip, port })
-        } else {
-            let ip: Ipv4Addr = s
-                .parse()
-                .map_err(|_| format!("'{raw}' is not a valid IPv4 or IPv4:Port"))?;
-            Ok(Self {
-                ip,
-                port: Self::DEFAULT_PORT,
-            })
-        }
-    }
-}
-
-impl Serialize for DnsServer {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-impl<'de> Deserialize<'de> for DnsServer {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        raw.parse().map_err(serde::de::Error::custom)
-    }
-}
+/// 旧版 `kmod-mwan4-sched` 已废弃字段，加载旧 JSON 配置时静默忽略以免阻塞升级。
+const LEGACY_IGNORED_GLOBAL_FIELDS: &[&str] = &[
+    "kmod_enabled",
+    "kmod_local_out",
+    "kmod_affinity_mode",
+    "latency_fastlane",
+    "game_affinity",
+    "game_affinity_ttl_secs",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -270,16 +207,9 @@ pub struct InterfaceConfig {
     /// 上行（WAN 出口）频宽上限（Mbps）；未设定时沿用 `max_mbps`（非对称线路才需要填）。
     #[serde(default)]
     pub up_mbps: Option<f64>,
-    /// 探测目标地址列表（TCP SYN 或 UDP DNS 探测 IP:Port），如 ["223.5.5.5:53", ...]
+    /// 探测目标地址列表（TCP SYN），如 ["223.5.5.5:53", ...]
     #[serde(default = "default_probe_targets")]
     pub probe_targets: Vec<SocketAddr>,
-    /// 单接口探测模式覆写（选填；留空时继承全局 `probe_mode`）。
-    #[serde(default)]
-    pub probe_mode: Option<ProbeMode>,
-    /// 该 WAN 专属的上游 DNS 服务器清单（支持 `IP` 或 `IP:Port`，选填，预设空 = 不干预）：
-    /// 健康时在内核主表自动维护 `/32` 路由（metric 42762）固定走该 WAN 出口，同时也作为可选内置 DNS 转发器的上游地址。
-    #[serde(default)]
-    pub dns_servers: Vec<DnsServer>,
     /// 隧道型 WAN 的 underlay 对端位址（选填）：封装封包真正要去的地方必须经由**其他** WAN 抵达，否则有约 1/N 机率被塞回隧道自己形成自环。
     /// 设定后守护进程在 main 表为每个位址补一条 /32，固定走「非隧道、metric 最小」的那条 WAN。
     #[serde(default)]
@@ -370,38 +300,26 @@ pub struct DaemonConfig {
     /// 内核默认 120 秒过慢，导致负载偏移/线路恢复后数分钟内新流仍挤旧线；30 秒既保护活跃长连接不断线，又让空闲桶更快再均衡。
     #[serde(default = "default_resilient_idle_timer_secs")]
     pub resilient_idle_timer_secs: u32,
-    /// resilient nexthop group 的不均衡强制迁移超时（秒，预设 60，范围 0 ~ 3600，0 = 不强制）：
-    /// 仅靠 idle_timer 在持续大流量/测速场景下会导致活跃桶永远不迁移回刚恢复的 WAN；设置上限可确保在限定时间内恢复多线均衡。
+    /// resilient nexthop group 的不均衡强制迁移超时（秒，预设 0 关闭，范围 0 ~ 3600）：
+    /// >0 会在失衡超过该时长后强制迁移活跃桶，容易打断正在进行的长连接；默认 0（仅迁移空闲桶，保连接稳定）。
     #[serde(default = "default_resilient_unbalanced_timer_secs")]
     pub resilient_unbalanced_timer_secs: u32,
-    /// 优雅退出时是否移除本程式下发的预设路由（预设 **false**）：删掉唯一出口会在旧实例已退出、新实例未下发的窗口内把路由器打成离线。
+    /// 优雅退出时是否移除本程式下发的转发规则与预设路由（预设 **false**）：
+    /// 保留规则让重启/升级/直接结束 `mwan4` 均不断网、不断既有连接；仅禁用服务或 `--cleanup` 时拆除。
     #[serde(default = "default_remove_routes_on_exit")]
     pub remove_routes_on_exit: bool,
     /// 启动时设定内核 `net.ipv{4,6}.fib_multipath_hash_policy`（预设 `l4`；明确写 `null` = 不写入）。变更需重启服务。
     /// 实测内核预设的 L3 会让同一目的 IP、只差来源埠的 24 条连线 100% 走同一条 WAN；`fib_multipath_hash_fields` 可写入但被内核忽略，有效开关是 policy。
     #[serde(default = "default_multipath_hash_policy")]
     pub multipath_hash_policy: Option<MultipathHashPolicy>,
-    /// 内核态分流模块（kmod-mwan4-sched）总开关（预设 false）：默认完全使用原生 ECMP；
-    /// 只有显式开启且模块版本足够新时才由内核按实时利用率接管新流选路。
-    /// 预设关闭的原因：v1.3.0 的 fwmark/游戏黏性会在 UDP 游戏流、NAT 打洞和权重切换时改派
-    /// 既有连接的中途封包，造成游戏掉线/重连；实测见 `/proc/net/mwan4_sched` 的 sticky_hits。
-    #[serde(default = "default_kmod_enabled")]
-    pub kmod_enabled: bool,
-    /// 内核分流模块的延迟快车道（预设 false）：把 ICMP/DNS/NTP/SSH 这类单流小流量固定到最低 RTT 线路。
-    /// 预设关闭：多流应用的信令/发现流（SIP、STUN）与数据流分处不同 WAN 会破坏 NAT 打洞，
-    /// 所以内核不再把它们列入快车道，且只有显式开启时才启用整条快车道。
+    /// 极简 `nftables` 首包 `ct mark` + 单路径独立表分流开关（预设 true，原生兼容高通 NSS / `qca-nss-ecm` 硬件加速）：
+    /// 首包通过 `inet mwan4` 打上 `ct mark` 后由 `ip rule fwmark` 命中对应 WAN 的唯一单路径表，
+    /// 后续包直通 NSS 硬件卸载；若系统无 `nft` 命令或关闭此项，则自动使用纯原生 FIB ECMP（适配 MTK PPE）。
+    #[serde(default = "default_nft_enabled")]
+    pub nft_enabled: bool,
+    /// `nftables` 新连接首包选路模式：`flow`（默认，交错加权轮询 `numgen inc`）/ `src_dst`（无状态源+目的 IP `jhash`）。
     #[serde(default)]
-    pub latency_fastlane: bool,
-    /// 游戏流量黏性（预设 true）：同一 LAN 源 IP 出现“游戏类 UDP 新流”（目的端口不属于 53/80/123/443）
-    /// 后建立该主机的 anchor，同一主机的所有游戏类 UDP 流（含多服务器）固定到同一 WAN；每个被游戏
-    /// UDP 流使用过的目的 IP 另存一个 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。
-    /// 普通浏览/下载/QUIC 到其他目的完全不受影响；只影响新流，既有连接不会被改派。
-    #[serde(default = "default_game_affinity")]
-    pub game_affinity: bool,
-    /// 游戏流量黏性的保持时间（秒，预设 300，范围 30 ~ 3600）：anchor 与目的 pin 由活动刷新，
-    /// 静默超过该时间后自动过期。
-    #[serde(default = "default_game_affinity_ttl_secs")]
-    pub game_affinity_ttl_secs: u32,
+    pub nft_balance_mode: NftBalanceMode,
     /// ECMP 权重模式：`static`（预设）或 `quality`（依 LQE 品质动态调整）
     #[serde(default)]
     pub weight_mode: WeightMode,
@@ -424,25 +342,6 @@ pub struct DaemonConfig {
     /// standard 下权重一变就重算整张 hash，实测 1:1→1:10 搬走 39%、1:10→1:2 搬走 24% 的既有 flow，却搬不动已建立的大流量；改 `resilient`/`auto` 即可生效。
     #[serde(default)]
     pub allow_dynamic_weights_on_standard: bool,
-    /// 全局健康探测协议：`tcp`（预设，TCP SYN）或 `dns`（真实 UDP DNS 查询，防假通；不占用本地端口）。
-    #[serde(default)]
-    pub probe_mode: ProbeMode,
-    /// `probe_mode = "dns"` 时查询的测试域名（预设 `baidu.com`）。
-    #[serde(default = "default_dns_probe_domain")]
-    pub dns_probe_domain: String,
-    /// 可选内置轻量级多线 UDP DNS 转发器监听地址（预设 `127.0.0.1`）。仅在 `dns_listen_port > 0` 时启用。
-    #[serde(default = "default_dns_listen_addr")]
-    pub dns_listen_addr: String,
-    /// 可选内置轻量级多线 UDP DNS 转发器监听端口（预设 `0` = 关闭，绝不默认占用 53 端口影响第三方 DNS 软件；可设为如 `5354` 供 AdGuardHome / SmartDNS / MosDNS 作上游）。
-    #[serde(default)]
-    pub dns_listen_port: u16,
-    /// 内置 DNS 转发器单次上游查询超时（毫秒，预设 2000，范围 100 ~ 15000）。
-    #[serde(default = "default_dns_forward_timeout_ms")]
-    pub dns_forward_timeout_ms: u64,
-    /// 可选的独立 resolv 输出路径（预设 `null` = 不写入任何文件，绝不覆盖 `/etc/resolv.conf` 或干扰第三方 DNS 软件）；
-    /// 若显式填写如 `/tmp/mwan4_resolv.conf`，会在健康 WAN 的 `dns_servers` 变化时原子写入供第三方软件按需引用。
-    #[serde(default)]
-    pub dns_resolv_file: Option<String>,
     /// 来源/目的策略分流规则（选填）；匹配的转发流量走指定 WAN，目标 WAN DOWN 时回退 ECMP。
     #[serde(default)]
     pub policies: Vec<PolicyConfig>,
@@ -532,30 +431,9 @@ fn default_multipath_hash_policy() -> Option<MultipathHashPolicy> {
     Some(MultipathHashPolicy::L4)
 }
 
-/// 预设关闭：原生 ECMP 已足够稳定；kmod 的 per-flow fwmark 在 UDP 游戏/NAT 场景会断流。
-fn default_kmod_enabled() -> bool {
-    false
-}
-
-/// 预设启用：游戏主机的新流黏在同一 WAN，避免游戏 NAT 端点每局漂移。
-fn default_game_affinity() -> bool {
+/// 预设开启：使用极简 `nftables` 首包 `ct mark` + 单路径独立表，原生兼容高通 NSS 加速；系统无 `nft` 时自动降级原生 ECMP。
+fn default_nft_enabled() -> bool {
     true
-}
-
-fn default_game_affinity_ttl_secs() -> u32 {
-    300
-}
-
-fn default_dns_probe_domain() -> String {
-    "baidu.com".to_string()
-}
-
-fn default_dns_listen_addr() -> String {
-    "127.0.0.1".to_string()
-}
-
-fn default_dns_forward_timeout_ms() -> u64 {
-    2000
 }
 
 fn default_resilient_idle_timer_secs() -> u32 {
@@ -563,7 +441,7 @@ fn default_resilient_idle_timer_secs() -> u32 {
 }
 
 fn default_resilient_unbalanced_timer_secs() -> u32 {
-    60
+    0
 }
 
 impl Default for DaemonConfig {
@@ -592,10 +470,8 @@ impl Default for DaemonConfig {
             resilient_unbalanced_timer_secs: default_resilient_unbalanced_timer_secs(),
             remove_routes_on_exit: default_remove_routes_on_exit(),
             multipath_hash_policy: default_multipath_hash_policy(),
-            kmod_enabled: default_kmod_enabled(),
-            latency_fastlane: false,
-            game_affinity: default_game_affinity(),
-            game_affinity_ttl_secs: default_game_affinity_ttl_secs(),
+            nft_enabled: default_nft_enabled(),
+            nft_balance_mode: NftBalanceMode::default(),
             weight_mode: WeightMode::default(),
             dynamic_weight_interval_ms: default_dynamic_weight_interval_ms(),
             dynamic_weight_min_ratio: default_dynamic_weight_min_ratio(),
@@ -603,12 +479,6 @@ impl Default for DaemonConfig {
             load_target_ratio: default_load_target_ratio(),
             load_recover_ratio: default_load_recover_ratio(),
             allow_dynamic_weights_on_standard: false,
-            probe_mode: ProbeMode::default(),
-            dns_probe_domain: default_dns_probe_domain(),
-            dns_listen_addr: default_dns_listen_addr(),
-            dns_listen_port: 0,
-            dns_forward_timeout_ms: default_dns_forward_timeout_ms(),
-            dns_resolv_file: None,
             policies: Vec::new(),
             interfaces: vec![
                 InterfaceConfig {
@@ -620,8 +490,6 @@ impl Default for DaemonConfig {
                     max_mbps: None,
                     up_mbps: None,
                     probe_targets: default_probe_targets(),
-                    probe_mode: None,
-                    dns_servers: Vec::new(),
                     underlay_targets: Vec::new(),
                     extra: Default::default(),
                 },
@@ -634,8 +502,6 @@ impl Default for DaemonConfig {
                     max_mbps: None,
                     up_mbps: None,
                     probe_targets: default_probe_targets(),
-                    probe_mode: None,
-                    dns_servers: Vec::new(),
                     underlay_targets: Vec::new(),
                     extra: Default::default(),
                 },
@@ -659,7 +525,7 @@ impl DaemonConfig {
         Ok(config)
     }
 
-    /// 是否依最大频宽比例计算 ECMP 权重：只要有一条线设定了 `max_mbps`。
+    /// 是否依最大频宽比例计算 ECMP/nft 权重：只要有一条线设定了 `max_mbps`。
     pub fn capacity_weights_on(&self) -> bool {
         self.interfaces.iter().any(|i| i.max_mbps.is_some())
     }
@@ -704,9 +570,9 @@ impl DaemonConfig {
                 self.probe_timeout_ms, self.check_interval_ms
             ));
         }
-        // 以 `_` 开头的未知栏位视为注解，其余多半是拼字错误，宁可启动前大声失败。
+        // 以 `_` 开头的未知栏位视为注解；已废弃的旧 kmod 字段静默忽略以兼容升级；其余视为拼字错误。
         for key in self.extra.keys() {
-            if !key.starts_with('_') {
+            if !key.starts_with('_') && !LEGACY_IGNORED_GLOBAL_FIELDS.contains(&key.as_str()) {
                 return Err(format!(
                     "unknown top-level config field: '{key}' (prefix comments with '_')"
                 ));
@@ -783,40 +649,6 @@ impl DaemonConfig {
                 "resilient_unbalanced_timer_secs {} out of range (0 ~ 3600)",
                 self.resilient_unbalanced_timer_secs
             ));
-        }
-        if !(30..=3600).contains(&self.game_affinity_ttl_secs) {
-            return Err(format!(
-                "game_affinity_ttl_secs {} out of range (30 ~ 3600)",
-                self.game_affinity_ttl_secs
-            ));
-        }
-        crate::dns::validate_dns_domain(&self.dns_probe_domain)?;
-        if self.dns_listen_addr.parse::<IpAddr>().is_err() {
-            return Err(format!(
-                "dns_listen_addr '{}' is not a valid IP address",
-                self.dns_listen_addr
-            ));
-        }
-        if !(100..=15_000).contains(&self.dns_forward_timeout_ms) {
-            return Err(format!(
-                "dns_forward_timeout_ms {} out of range (100 ~ 15000)",
-                self.dns_forward_timeout_ms
-            ));
-        }
-        if let Some(ref path) = self.dns_resolv_file {
-            if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
-                return Err(format!(
-                    "dns_resolv_file '{path}' must be a valid absolute file path"
-                ));
-            }
-            if Path::new(path)
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(format!(
-                    "dns_resolv_file '{path}' must not contain '..' path traversal"
-                ));
-            }
         }
 
         let mut seen = std::collections::HashSet::new();
@@ -897,24 +729,6 @@ impl DaemonConfig {
                 if underlay.is_loopback() || underlay.is_multicast() || underlay.is_broadcast() {
                     return Err(format!(
                         "Interface {} underlay target {underlay} is not a usable unicast address",
-                        iface.name
-                    ));
-                }
-            }
-            for dns in &iface.dns_servers {
-                if dns.ip.is_unspecified()
-                    || dns.ip.is_loopback()
-                    || dns.ip.is_multicast()
-                    || dns.ip.is_broadcast()
-                {
-                    return Err(format!(
-                        "Interface {} dns_server {dns} is not a usable unicast IPv4 address",
-                        iface.name
-                    ));
-                }
-                if dns.port == 0 {
-                    return Err(format!(
-                        "Interface {} dns_server {dns} has port 0",
                         iface.name
                     ));
                 }
@@ -1373,46 +1187,32 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_scheduler_config_defaults() {
+    fn test_nft_engine_config_defaults_and_legacy_kmod_compat() {
         let cfg = DaemonConfig::default();
-        assert!(!cfg.kmod_enabled);
-        assert!(!cfg.latency_fastlane);
-        assert!(cfg.game_affinity);
-        assert_eq!(cfg.game_affinity_ttl_secs, 300);
+        assert!(cfg.nft_enabled);
+        assert_eq!(cfg.nft_balance_mode, NftBalanceMode::Flow);
+        assert_eq!(cfg.resilient_unbalanced_timer_secs, 0);
+        assert!(cfg.validate().is_ok());
 
-        // 旧设定档没有这些栏位：必须保持「内核调度关闭、快车道关闭、游戏黏性开启」。
-        let old: DaemonConfig =
-            serde_json::from_str(r#"{"interfaces":[{"name":"wan1"}]}"#).unwrap();
-        assert!(!old.kmod_enabled);
-        assert!(!old.latency_fastlane);
-        assert!(old.game_affinity);
-        assert_eq!(old.game_affinity_ttl_secs, 300);
-        assert!(old.validate().is_ok());
-
-        let explicit: DaemonConfig = serde_json::from_str(
-            r#"{"kmod_enabled":true,"latency_fastlane":true,
-                "game_affinity":false,"game_affinity_ttl_secs":120,
+        // 旧设定档带历史 kmod 字段：必须静默兼容通过校验，并采用新的默认 nft 引擎配置。
+        let legacy: DaemonConfig = serde_json::from_str(
+            r#"{"kmod_enabled":true,"kmod_local_out":true,"kmod_affinity_mode":"dst_sticky",
+                "latency_fastlane":true,"game_affinity":true,"game_affinity_ttl_secs":300,
                 "interfaces":[{"name":"wan1"}]}"#,
         )
         .unwrap();
-        assert!(explicit.kmod_enabled);
-        assert!(explicit.latency_fastlane);
-        assert!(!explicit.game_affinity);
-        assert_eq!(explicit.game_affinity_ttl_secs, 120);
-        assert!(explicit.validate().is_ok());
-    }
+        assert!(legacy.nft_enabled);
+        assert_eq!(legacy.nft_balance_mode, NftBalanceMode::Flow);
+        assert!(legacy.validate().is_ok(), "{:?}", legacy.validate());
 
-    #[test]
-    fn test_game_affinity_ttl_bounds() {
-        let mut cfg = DaemonConfig::default();
-        cfg.game_affinity_ttl_secs = 29;
-        assert!(cfg.validate().is_err());
-        cfg.game_affinity_ttl_secs = 30;
-        assert!(cfg.validate().is_ok());
-        cfg.game_affinity_ttl_secs = 3600;
-        assert!(cfg.validate().is_ok());
-        cfg.game_affinity_ttl_secs = 3601;
-        assert!(cfg.validate().is_err());
+        let explicit: DaemonConfig = serde_json::from_str(
+            r#"{"nft_enabled":false,"nft_balance_mode":"src_dst",
+                "interfaces":[{"name":"wan1"}]}"#,
+        )
+        .unwrap();
+        assert!(!explicit.nft_enabled);
+        assert_eq!(explicit.nft_balance_mode, NftBalanceMode::SrcDst);
+        assert!(explicit.validate().is_ok());
     }
 
     /// 位元值取自 Linux 6.12+ `include/net/ip_fib.h` UAPI，并与 `src/main.rs` 的 L3/L4 遮罩常数一致。
@@ -1634,90 +1434,5 @@ mod tests {
         );
         assert!(parse_ipv4_prefix("192.168.3.0").is_err());
         assert!(parse_ipv4_prefix("192.168.3.0/33").is_err());
-    }
-
-    #[test]
-    fn test_dns_config_defaults_and_validation() {
-        let cfg = DaemonConfig::default();
-        assert_eq!(cfg.probe_mode, ProbeMode::Tcp);
-        assert_eq!(cfg.dns_probe_domain, "baidu.com");
-        assert_eq!(cfg.dns_resolv_file, None);
-        assert!(cfg.interfaces[0].dns_servers.is_empty());
-        assert_eq!(cfg.interfaces[0].probe_mode, None);
-        assert!(cfg.validate().is_ok());
-
-        // 兼容旧配置（不含新 DNS 字段）
-        let old: DaemonConfig =
-            serde_json::from_str(r#"{"interfaces":[{"name":"wan1"}]}"#).unwrap();
-        assert_eq!(old.probe_mode, ProbeMode::Tcp);
-        assert_eq!(old.dns_probe_domain, "baidu.com");
-        assert_eq!(old.dns_resolv_file, None);
-        assert!(old.validate().is_ok());
-
-        // 合法 DNS 探测、自定义端口与路由绑定配置
-        let ok: DaemonConfig = serde_json::from_str(
-            r#"{
-                "probe_mode": "dns",
-                "dns_probe_domain": "www.baidu.com",
-                "dns_listen_addr": "127.0.0.1",
-                "dns_listen_port": 5354,
-                "dns_forward_timeout_ms": 1500,
-                "dns_resolv_file": "/tmp/mwan4_resolv.conf",
-                "interfaces": [
-                    {"name": "wan1", "probe_mode": "tcp", "dns_servers": ["202.96.128.86"]},
-                    {"name": "wan2", "dns_servers": ["221.6.4.66:5353", "223.5.5.5"]}
-                ]
-            }"#,
-        )
-        .unwrap();
-        assert!(ok.validate().is_ok());
-        assert_eq!(ok.probe_mode, ProbeMode::Dns);
-        assert_eq!(ok.dns_listen_port, 5354);
-        assert_eq!(ok.interfaces[0].probe_mode, Some(ProbeMode::Tcp));
-        assert_eq!(ok.interfaces[0].dns_servers[0].port, 53);
-        assert_eq!(ok.interfaces[1].dns_servers[0].port, 5353);
-        assert_eq!(
-            ok.interfaces[1].dns_servers[0].to_string(),
-            "221.6.4.66:5353"
-        );
-        assert_eq!(ok.interfaces[1].dns_servers[1].to_string(), "223.5.5.5");
-
-        // 非法端口 0 与非法监听地址
-        assert!(
-            serde_json::from_str::<DaemonConfig>(
-                r#"{"interfaces":[{"name":"wan1","dns_servers":["223.5.5.5:0"]}]}"#
-            )
-            .is_err()
-        );
-        let mut bad_listen = DaemonConfig::default();
-        bad_listen.dns_listen_addr = "not-an-ip".into();
-        assert!(bad_listen.validate().is_err());
-        let mut bad_timeout = DaemonConfig::default();
-        bad_timeout.dns_forward_timeout_ms = 50;
-        assert!(bad_timeout.validate().is_err());
-
-        // 非法域名
-        let mut bad_domain = DaemonConfig::default();
-        bad_domain.dns_probe_domain = "-invalid..domain".into();
-        assert!(bad_domain.validate().is_err());
-
-        // 非法 resolv 路径（相对路径或路径穿越）
-        for bad_path in ["", "relative/resolv.conf", "/tmp/../etc/resolv.conf"] {
-            let mut bad = DaemonConfig::default();
-            bad.dns_resolv_file = Some(bad_path.into());
-            assert!(bad.validate().is_err(), "should reject path '{bad_path}'");
-        }
-
-        // 非法 DNS 服务器地址（0.0.0.0 / loopback / multicast / broadcast）
-        for bad_ip in [
-            Ipv4Addr::new(0, 0, 0, 0),
-            Ipv4Addr::new(127, 0, 0, 1),
-            Ipv4Addr::new(224, 0, 0, 1),
-            Ipv4Addr::new(255, 255, 255, 255),
-        ] {
-            let mut bad = DaemonConfig::default();
-            bad.interfaces[0].dns_servers = vec![DnsServer::new(bad_ip, 53)];
-            assert!(bad.validate().is_err(), "should reject dns {bad_ip}");
-        }
     }
 }

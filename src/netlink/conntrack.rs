@@ -587,8 +587,10 @@ impl ConntrackManager {
 #[cfg(target_os = "linux")]
 impl Drop for ConntrackManager {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.sock_fd);
+        if self.sock_fd >= 0 {
+            unsafe {
+                libc::close(self.sock_fd);
+            }
         }
     }
 }

@@ -5,20 +5,17 @@ use std::process;
 use std::time::{Duration, Instant};
 
 mod config;
-mod dns;
-mod kmod;
 mod lqe;
 mod netlink;
+mod nft;
 mod prober;
 mod uci;
 
-use config::{
-    DaemonConfig, DnsServer, EcmpMode, HashField, MultipathHashPolicy, ProbeMode, WeightMode,
-};
+use config::{DaemonConfig, EcmpMode, HashField, MultipathHashPolicy, WeightMode};
 use lqe::{LinkQualityEstimator, LinkState};
 use netlink::conntrack::ConntrackManager;
 use netlink::route::{
-    AF_INET, ActiveWanRoute, ActiveWanRouteV6, DnsRoute, FWMARK_RULE_PRIORITY_BASE, FwmarkRule,
+    AF_INET, AF_INET6, ActiveWanRoute, ActiveWanRouteV6, FWMARK_RULE_PRIORITY_BASE, FwmarkRule,
     InstalledVariant, POLICY_RULE_PRIORITY_BASE, PROBE_RULE_PRIORITY_BASE, PROBE_TABLE_BASE,
     PolicyRule, ProbePath, RouteManager,
 };
@@ -63,6 +60,7 @@ OPTIONS:
     -c, --config <FILE>    Path to JSON or OpenWrt UCI config file (e.g. /etc/config/mwan4)
     -t, --check-config <FILE>
                            Validate a JSON or UCI config file and exit (0 = valid, 1 = invalid)
+    --cleanup              Remove mwan4 nftables table and ip rules (keeps main default route)
     --gen-config           Output default JSON configuration template to stdout
     -v, --version          Print version information
     -h, --help             Print this help message
@@ -77,6 +75,8 @@ SUBCOMMANDS:
 static PID_FILE_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
 /// 取得 PID 档的 flock 独占锁：随行程结束自动释放，避开读 PID 查 /proc 的 race 与 PID 复用误判。
+/// 重启窗口内旧实例可能仍在完成 netlink 清理，遇到 EWOULDBLOCK 时短暂退避重试（最多 3 秒），
+/// 且获取锁后核对 inode 一致、退出时不 unlink 锁文件，彻底消除 flock+unlink 竞态。
 fn acquire_pid_file() -> Result<(), String> {
     let pid_file = pid_file_path();
     let path = std::path::Path::new(&pid_file);
@@ -84,47 +84,73 @@ fn acquire_pid_file() -> Result<(), String> {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|e| format!("failed to open {pid_file}: {e}"))?;
+    const MAX_ATTEMPTS: usize = 30;
+    const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if ret != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                let existing = std::fs::read_to_string(path).unwrap_or_default();
-                return Err(format!(
-                    "another mwan4 instance is already running (pid {}); refusing to start",
-                    existing.trim()
-                ));
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("failed to open {pid_file}: {e}"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if ret != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        std::thread::sleep(RETRY_DELAY);
+                        continue;
+                    }
+                    let existing = std::fs::read_to_string(path).unwrap_or_default();
+                    return Err(format!(
+                        "another mwan4 instance is already running (pid {}); refusing to start",
+                        existing.trim()
+                    ));
+                }
+                return Err(format!("failed to lock {pid_file}: {e}"));
             }
-            return Err(format!("failed to lock {pid_file}: {e}"));
+
+            // 确认当前已锁定的 fd 仍对应磁盘路径上的同一个 inode（防止旧版 unlink 造成的竞态）
+            let fd_meta = file.metadata().ok();
+            let path_meta = std::fs::metadata(path).ok();
+            if let (Some(fm), Some(pm)) = (fd_meta, path_meta) {
+                if fm.dev() != pm.dev() || fm.ino() != pm.ino() {
+                    std::thread::sleep(RETRY_DELAY);
+                    continue;
+                }
+            }
         }
+
+        {
+            use std::io::Write;
+            file.set_len(0)
+                .map_err(|e| format!("failed to truncate {pid_file}: {e}"))?;
+            write!(file, "{}", process::id())
+                .map_err(|e| format!("failed to write {pid_file}: {e}"))?;
+            file.flush()
+                .map_err(|e| format!("failed to flush {pid_file}: {e}"))?;
+        }
+
+        let _ = PID_FILE_LOCK.set(file);
+        return Ok(());
     }
 
-    {
-        use std::io::Write;
-        file.set_len(0)
-            .map_err(|e| format!("failed to truncate {pid_file}: {e}"))?;
-        write!(file, "{}", process::id())
-            .map_err(|e| format!("failed to write {pid_file}: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("failed to flush {pid_file}: {e}"))?;
-    }
-
-    let _ = PID_FILE_LOCK.set(file);
-    Ok(())
+    Err(format!(
+        "failed to acquire lock on {pid_file} after retries"
+    ))
 }
 
 fn release_pid_file() {
-    let _ = std::fs::remove_file(pid_file_path());
+    // 不 unlink PID 锁文件：flock 绑定在 inode 上，进程退出时内核自动释放锁；
+    // unlink 会导致新旧实例锁定不同 inode 而产生双实例竞态。
 }
 
 /// 交给 netlink worker 执行绪处理：这些 syscall 会阻塞数秒，不能跑在非同步主回圈里。
@@ -136,10 +162,10 @@ enum NetlinkCmd {
     SetProbePaths(Vec<ProbePath>, bool),
     FlushConntrack(Vec<ConntrackTarget>),
     SetPolicies(Vec<PolicyRule>),
-    /// 内核态调度模块（kmod-mwan4-sched）配套的 fwmark -> table 规则。
+    /// 极简 nftables 首包打标引擎配套的 fwmark -> table 规则。
     SetFwmarkRules(Vec<FwmarkRule>),
-    /// 每 WAN 专属上游 DNS `/32` 出口绑定路由（空清单 = 全部移除）。
-    SetDnsRoutes(Vec<DnsRoute>),
+    /// 原子提交 `table inet mwan4` nftables 规则脚本（含清理脚本）。
+    SyncNft(String),
     /// 退出但保留预设路由时，仍须拆除隧道 underlay `/32`，避免旧闸道失效造成封装封包黑洞。
     ClearUnderlayRoutes,
     ClearRoutes,
@@ -158,7 +184,7 @@ enum NetlinkOp {
     Conntrack,
     Policies,
     FwmarkRules,
-    DnsRoutes,
+    NftRules,
 }
 
 /// 主回圈据此判断「已入伫列」是否真的生效，失败就强制下个 tick 重下。
@@ -229,7 +255,7 @@ fn spawn_netlink_worker(
                 let mut flush: Vec<ConntrackTarget> = Vec::new();
                 let mut policies: Option<Vec<PolicyRule>> = None;
                 let mut fwmark_rules: Option<Vec<FwmarkRule>> = None;
-                let mut dns_routes: Option<Vec<DnsRoute>> = None;
+                let mut nft_script: Option<String> = None;
                 let mut clear_underlay = false;
                 let mut clear_routes = false;
                 for c in batch {
@@ -253,7 +279,7 @@ fn spawn_netlink_worker(
                         }
                         NetlinkCmd::SetPolicies(rules) => policies = Some(rules),
                         NetlinkCmd::SetFwmarkRules(rules) => fwmark_rules = Some(rules),
-                        NetlinkCmd::SetDnsRoutes(routes) => dns_routes = Some(routes),
+                        NetlinkCmd::SyncNft(script) => nft_script = Some(script),
                         NetlinkCmd::ClearUnderlayRoutes => clear_underlay = true,
                         NetlinkCmd::ClearRoutes => clear_routes = true,
                     }
@@ -284,6 +310,23 @@ fn spawn_netlink_worker(
                         }
                     };
                     let _ = result_tx.send(NetlinkOutcome::new(NetlinkOp::Ipv6Routes, ok, detail));
+                }
+                // Conntrack 清理放在 Apply 之后、SetFwmarkRules 之前：
+                // 1) ECMP 模式下已先切换新默认路由，清掉旧会话后新包立即走新路由；
+                // 2) nft 模式下在撤掉离开 WAN 的 fwmark 规则之前先清掉其会话（同步通知高通 ECM 驱逐 NSS 流），避免 SNAT 失配。
+                if !flush.is_empty() {
+                    let iface_names: Vec<String> =
+                        flush.iter().map(|(name, _)| name.clone()).collect();
+                    let names = iface_names.join(", ");
+                    let outcome = match conntrack_mgr.flush_interfaces_conntrack(&flush) {
+                        Ok(_) => NetlinkOutcome::new(NetlinkOp::Conntrack, true, None),
+                        Err(e) => {
+                            debug!("[{names}] Conntrack flush failed: {e}");
+                            NetlinkOutcome::new(NetlinkOp::Conntrack, false, Some(e.to_string()))
+                                .with_failed_ifaces(iface_names)
+                        }
+                    };
+                    let _ = result_tx.send(outcome);
                 }
                 if let Some((paths, clean_host_routes)) = probe_paths {
                     if clean_host_routes {
@@ -322,29 +365,15 @@ fn spawn_netlink_worker(
                     };
                     let _ = result_tx.send(NetlinkOutcome::new(NetlinkOp::FwmarkRules, ok, detail));
                 }
-                if let Some(routes) = dns_routes {
-                    let (ok, detail) = match route_mgr.sync_dns_routes(&routes) {
+                if let Some(script) = nft_script {
+                    let (ok, detail) = match nft::apply_script(&script) {
                         Ok(()) => (true, None),
                         Err(e) => {
-                            debug!("DNS host route update failed: {e}");
+                            warn!("Failed to apply nftables ruleset: {e}");
                             (false, Some(e.to_string()))
                         }
                     };
-                    let _ = result_tx.send(NetlinkOutcome::new(NetlinkOp::DnsRoutes, ok, detail));
-                }
-                if !flush.is_empty() {
-                    let iface_names: Vec<String> =
-                        flush.iter().map(|(name, _)| name.clone()).collect();
-                    let names = iface_names.join(", ");
-                    let outcome = match conntrack_mgr.flush_interfaces_conntrack(&flush) {
-                        Ok(_) => NetlinkOutcome::new(NetlinkOp::Conntrack, true, None),
-                        Err(e) => {
-                            debug!("[{names}] Conntrack flush failed: {e}");
-                            NetlinkOutcome::new(NetlinkOp::Conntrack, false, Some(e.to_string()))
-                                .with_failed_ifaces(iface_names)
-                        }
-                    };
-                    let _ = result_tx.send(outcome);
+                    let _ = result_tx.send(NetlinkOutcome::new(NetlinkOp::NftRules, ok, detail));
                 }
                 if clear_underlay {
                     if let Err(e) = route_mgr.clear_underlay_routes() {
@@ -484,32 +513,63 @@ fn link_watch_active(_w: &LinkWatch) -> bool {
     false
 }
 
-/// 重新解析 ifindex；解析不到就归零（保留旧值会把已死 index 继续写进内核路由）。
-fn refresh_ifindex(monitor: &mut WanMonitor, reason: &str) -> bool {
-    match if_nametoindex(&monitor.ifname) {
-        Ok(idx) => {
-            if idx != monitor.ifindex {
-                info!(
-                    "Interface {} ifindex changed: {} -> {} ({reason})",
-                    monitor.ifname, monitor.ifindex, idx
-                );
-                monitor.ifindex = idx;
-                return true;
-            }
-            false
-        }
-        Err(e) => {
-            if monitor.ifindex != 0 {
-                warn!(
-                    "Interface {} is gone ({}); marking it unusable until it returns ({reason})",
-                    monitor.ifname, e
-                );
-                monitor.ifindex = 0;
-                return true;
-            }
-            false
-        }
+/// 将配置中的接口名解析为实际 Linux 内核网卡名与 ifindex：
+/// 1) 若配置名本身已是内核网卡（如 `lan1` / `eth0` / `pppoe-wan1` / `wg0`），直接使用；
+/// 2) 否则尝试读取 OpenWrt `/etc/config/network`，将逻辑接口名（如 `wan1`）映射为物理/L3 设备（如 `lan1` 或 `pppoe-wan1`）。
+fn resolve_monitor_device(config_name: &str) -> (String, u32, Option<std::net::Ipv4Addr>) {
+    if let Ok(idx) = if_nametoindex(config_name) {
+        return (config_name.to_string(), idx, None);
     }
+    if let Some(net_info) = uci::resolve_openwrt_interface(config_name) {
+        let idx = if_nametoindex(&net_info.device).unwrap_or(0);
+        return (net_info.device, idx, net_info.gateway);
+    }
+    (config_name.to_string(), 0, None)
+}
+
+/// 重新解析 ifindex（及 OpenWrt 逻辑接口 -> 物理/L3 设备映射）；解析不到就归零（保留旧值会把已死 index 继续写进内核路由）。
+fn refresh_ifindex(monitor: &mut WanMonitor, reason: &str) -> bool {
+    if let Ok(idx) = if_nametoindex(&monitor.ifname) {
+        if idx != monitor.ifindex {
+            info!(
+                "Interface {} (dev {}) ifindex changed: {} -> {} ({reason})",
+                monitor.config_name, monitor.ifname, monitor.ifindex, idx
+            );
+            monitor.ifindex = idx;
+            return true;
+        }
+        return false;
+    }
+
+    // 当前内核设备名解析不到：重新检查 config_name 本身及 OpenWrt /etc/config/network 映射
+    let (resolved_dev, resolved_idx, fallback_gw) = resolve_monitor_device(&monitor.config_name);
+    if fallback_gw.is_some() {
+        monitor.network_fallback_gateway = fallback_gw;
+    }
+    let dev_changed = resolved_dev != monitor.ifname;
+    let idx_changed = resolved_idx != monitor.ifindex;
+    if dev_changed {
+        info!(
+            "Resolved OpenWrt interface '{}' -> netdev '{}' (ifindex {}, {reason})",
+            monitor.config_name, resolved_dev, resolved_idx
+        );
+        monitor.ifname = resolved_dev;
+    }
+    if idx_changed {
+        if resolved_idx == 0 {
+            warn!(
+                "Interface {} (dev {}) is gone; marking it unusable until it returns ({reason})",
+                monitor.config_name, monitor.ifname
+            );
+        } else {
+            info!(
+                "Interface {} (dev {}) ifindex changed: {} -> {} ({reason})",
+                monitor.config_name, monitor.ifname, monitor.ifindex, resolved_idx
+            );
+        }
+        monitor.ifindex = resolved_idx;
+    }
+    dev_changed || idx_changed
 }
 
 fn refresh_interface_state(monitors: &mut [WanMonitor], reason: &str) -> bool {
@@ -536,15 +596,19 @@ fn refresh_affected_interfaces(
             match e {
                 netlink::link::LinkEvent::Link {
                     ifname: Some(name), ..
-                } if name == &monitor.ifname => {
+                } if name == &monitor.ifname || name == &monitor.config_name => {
                     touched = true;
                     reindex = true;
                 }
-                netlink::link::LinkEvent::Link { ifindex, .. } if *ifindex == monitor.ifindex => {
+                netlink::link::LinkEvent::Link { ifindex, .. }
+                    if monitor.ifindex != 0 && *ifindex == monitor.ifindex =>
+                {
                     touched = true;
                     reindex = true;
                 }
-                netlink::link::LinkEvent::Address { ifindex } if *ifindex == monitor.ifindex => {
+                netlink::link::LinkEvent::Address { ifindex }
+                    if monitor.ifindex != 0 && *ifindex == monitor.ifindex =>
+                {
                     touched = true;
                 }
                 _ => {}
@@ -568,6 +632,43 @@ fn refresh_affected_interfaces(
     _events: &[netlink::link::LinkEvent],
 ) -> (bool, bool) {
     (false, false)
+}
+
+/// 显式清理 mwan4 下发的 nftables 表、fwmark/策略/探针规则与状态文件，但保留主表默认路由避免断网。
+fn run_cleanup() -> Result<(), Box<dyn std::error::Error>> {
+    if nft::is_available() {
+        if let Err(e) = nft::remove_table() {
+            warn!(
+                "Failed to remove nftables table inet {}: {e}",
+                nft::NFT_TABLE_NAME
+            );
+        } else {
+            info!("Removed nftables table inet {}", nft::NFT_TABLE_NAME);
+        }
+    }
+    match RouteManager::new(0, EcmpMode::Auto) {
+        Ok(mut route_mgr) => {
+            if let Err(e) = route_mgr.sweep_fwmark_rules() {
+                warn!("Failed to sweep fwmark rules: {e}");
+            }
+            if let Err(e) = route_mgr.sweep_policy_rules() {
+                warn!("Failed to sweep policy rules: {e}");
+            }
+            if let Err(e) = route_mgr.sweep_probe_paths() {
+                warn!("Failed to sweep probe paths: {e}");
+            }
+            if let Err(e) = route_mgr.sweep_all_own_host_routes() {
+                warn!("Failed to sweep host routes: {e}");
+            }
+        }
+        Err(e) => {
+            warn!("Failed to open netlink socket for cleanup: {e}");
+        }
+    }
+    let _ = std::fs::remove_file(STATUS_FILE);
+    let _ = std::fs::remove_file(STATUS_TMP_FILE);
+    info!("mwan4 rules cleaned up (main default route preserved).");
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -619,6 +720,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             other if other.starts_with("--check-config=") => {
                 check_config_path = Some(other["--check-config=".len()..].to_string());
+            }
+            "--cleanup" => {
+                if let Err(e) = run_cleanup() {
+                    eprintln!("Cleanup error: {e}");
+                    process::exit(1);
+                }
+                return Ok(());
             }
             "--gen-config" => {
                 let default_cfg = DaemonConfig::default();
@@ -732,10 +840,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             process::exit(1);
         }
     };
-    // 先扫掉自己保留区段内残留的探针规则／表内路由：上次的介面顺序可能不同，残留 `oif` 规则会把探针导向旧闸道。
     let mut route_mgr = route_mgr;
-    if let Err(e) = route_mgr.sweep_probe_paths() {
-        warn!("Failed to sweep stale probe paths on startup: {e}");
+
+    // 极简 nftables 首包 ct mark 引擎检测（面向高通 NSS / qca-nss-ecm 硬件加速）：
+    // 若配置开启且系统存在 `nft`，启用首包打标 + 单路径独立表；否则自动退回纯原生 FIB ECMP。
+    let nft_available = nft::is_available();
+    let nft_active = nft_available && config.nft_enabled;
+    if config.nft_enabled && !nft_available {
+        warn!("nft_enabled=true but 'nft' binary was not found; falling back to native FIB ECMP");
+    } else if !nft_active {
+        if nft_available {
+            if let Err(e) = nft::remove_table() {
+                debug!("Failed to clear stale nftables table: {e}");
+            }
+        }
+        info!("nft_enabled=false: using pure native FIB ECMP (zero nftables)");
+    } else {
+        info!(
+            "nftables first-packet ct-mark engine enabled (table inet {}, mode={}, NSS/ECM compatible)",
+            nft::NFT_TABLE_NAME,
+            config.nft_balance_mode.as_str()
+        );
+    }
+
+    // 启动清扫策略：
+    // - 纯 ECMP 模式：立刻清扫探针、策略与历史 fwmark 规则，确保干净起步；
+    // - nft 模式：为了实现重启/升级零中断，启动前不先拆掉旧探针表和 fwmark 规则，
+    //   由首拍通过 NLM_F_REPLACE 与原子 `nft -f -` 无缝覆盖。
+    if !nft_active {
+        if let Err(e) = route_mgr.sweep_probe_paths() {
+            warn!("Failed to sweep stale probe paths on startup: {e}");
+        }
+        if let Err(e) = route_mgr.sweep_fwmark_rules() {
+            warn!("Failed to sweep stale fwmark rules on startup: {e}");
+        }
     }
     // 清掉上次残留的主表 /32（按专属 metric 转储，涵盖已移除的目标）；执行期只清探针 /32。
     match route_mgr.sweep_all_own_host_routes() {
@@ -743,67 +881,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(n) => info!("Cleaned up {n} leftover mwan4 host route(s) on startup"),
         Err(e) => warn!("Failed to clean up leftover mwan4 host routes: {e}"),
     }
-    // 策略规则与 fwmark 规则的保留区段也先清：上次的规则可能指向已不存在的表／网关。
     if let Err(e) = route_mgr.sweep_policy_rules() {
         warn!("Failed to sweep stale policy rules on startup: {e}");
-    }
-    if let Err(e) = route_mgr.sweep_fwmark_rules() {
-        warn!("Failed to sweep stale fwmark rules on startup: {e}");
-    }
-    // 模块是否启用由用户决定：kmod_enabled=false 时即使 .ko 已加载也只用原生 ECMP。
-    // 另外必须核对模块版本：v1.0.0 会擅自改派既有连接（见 kmod::MIN_KERNEL_VERSION）。
-    let kmod_available = kmod::is_available();
-    let kmod_version = if kmod_available {
-        kmod::loaded_version()
-    } else {
-        None
-    };
-    let kmod_version_ok = kmod_version.is_some_and(|v| v >= kmod::MIN_KERNEL_VERSION);
-    let kmod_affinity_ok = kmod_version.is_some_and(|v| v >= kmod::GAME_AFFINITY_MIN_VERSION);
-    let kmod_present = kmod_available && config.kmod_enabled && kmod_version_ok;
-    // 游戏流量黏性需 v1.3.0+；旧模块的整机固定行为会被直接下发关闭值。
-    let kmod_game_affinity = kmod_present && config.game_affinity && kmod_affinity_ok;
-    if kmod_available {
-        if !kmod_version_ok {
-            match kmod_version {
-                Some((major, minor, patch)) => error!(
-                    "Kernel scheduler module v{major}.{minor}.{patch} is older than the required \
-                     v{}.{}.{}: it re-homes established flows, leaving their conntrack NAT binding \
-                     on the old WAN. Update kmod-mwan4-sched; using native ECMP meanwhile",
-                    kmod::MIN_KERNEL_VERSION.0,
-                    kmod::MIN_KERNEL_VERSION.1,
-                    kmod::MIN_KERNEL_VERSION.2
-                ),
-                None => error!(
-                    "Cannot read the version from {}; using native ECMP \
-                     (update kmod-mwan4-sched if this persists)",
-                    kmod::PROC_PATH
-                ),
-            }
-            if let Err(e) = kmod::disable_kernel_scheduler() {
-                warn!("Failed to disable the older kernel scheduler: {e}");
-            }
-        } else if !config.kmod_enabled {
-            info!("Kernel scheduler module detected but kmod_enabled=false: using native ECMP");
-            if let Err(e) = kmod::disable_kernel_scheduler() {
-                warn!("Failed to clear stale kernel scheduler state: {e}");
-            }
-        } else if let Some((major, minor, patch)) = kmod_version {
-            info!(
-                "Detected kernel scheduler module v{major}.{minor}.{patch} ({}): \
-                 per-flow fwmark scheduling enabled",
-                kmod::PROC_PATH
-            );
-            if config.game_affinity && !kmod_affinity_ok {
-                warn!(
-                    "game_affinity requires kmod-mwan4-sched v{}.{}.{}+ (loaded v{major}.{minor}.{patch}); \
-                     new game flows will still be balanced per-flow until the module is updated",
-                    kmod::GAME_AFFINITY_MIN_VERSION.0,
-                    kmod::GAME_AFFINITY_MIN_VERSION.1,
-                    kmod::GAME_AFFINITY_MIN_VERSION.2
-                );
-            }
-        }
     }
     // 只用于「问内核路径」的查询 socket，与 worker 的写入 socket 分开。
     let mut query_mgr = match RouteManager::new(config.route_priority, config.ecmp_mode) {
@@ -844,25 +923,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
     let mut monitors: Vec<WanMonitor> = Vec::new();
+    let mut seen_netdevs: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for iface_cfg in &config.interfaces {
-        let ifindex = match if_nametoindex(&iface_cfg.name) {
-            Ok(idx) => {
-                info!("Mapped interface {} -> ifindex {}", iface_cfg.name, idx);
-                idx
-            }
-            Err(e) => {
-                warn!(
-                    "Could not resolve ifindex for interface {}: {}. Will try dynamically during runtime.",
-                    iface_cfg.name, e
-                );
-                0
-            }
-        };
+        let (ifname, ifindex, network_fallback_gateway) = resolve_monitor_device(&iface_cfg.name);
+        if ifname != iface_cfg.name {
+            info!(
+                "Resolved OpenWrt logical interface '{}' -> netdev '{}' (ifindex {})",
+                iface_cfg.name, ifname, ifindex
+            );
+        } else if ifindex != 0 {
+            info!("Mapped interface {} -> ifindex {}", ifname, ifindex);
+        } else {
+            warn!(
+                "Could not resolve ifindex for interface '{}'. Will retry dynamically during runtime.",
+                iface_cfg.name
+            );
+        }
+        if let Some(prev_cfg) = seen_netdevs.insert(ifname.clone(), iface_cfg.name.clone()) {
+            warn!(
+                "Interfaces '{}' and '{}' both resolve to the same kernel netdev '{}': \
+                 check /etc/config/mwan4 and /etc/config/network to avoid duplicate routing entries",
+                prev_cfg, iface_cfg.name, ifname
+            );
+        }
 
+        let initial_ip = crate::netlink::util::get_interface_ipv4(&ifname).ok();
         monitors.push(WanMonitor {
-            ifname: iface_cfg.name.clone(),
+            config_name: iface_cfg.name.clone(),
+            ifname,
             ifindex,
             configured_gateway: iface_cfg.gateway,
+            network_fallback_gateway,
             gateway: iface_cfg.gateway,
             gateway6: iface_cfg.gateway6,
             metric: iface_cfg.metric,
@@ -883,13 +975,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .or(iface_cfg.max_mbps)
                 .map(|mbps| mbps * 1_000_000.0),
             targets: iface_cfg.probe_targets.clone(),
-            probe_mode: iface_cfg.probe_mode.unwrap_or(config.probe_mode),
-            dns_servers: iface_cfg.dns_servers.clone(),
             preferred_target: 0,
             configured_underlay_targets: iface_cfg.underlay_targets.clone(),
             underlay_targets: iface_cfg.underlay_targets.clone(),
-            cached_ip: crate::netlink::util::get_interface_ipv4(&iface_cfg.name).ok(),
-            last_known_ip: crate::netlink::util::get_interface_ipv4(&iface_cfg.name).ok(),
+            cached_ip: initial_ip,
+            last_known_ip: initial_ip,
             last_conntrack_flush: None,
             last_probe_error: None,
             last_error_is_local: false,
@@ -904,68 +994,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     refresh_dynamic_link_params(&mut monitors, &mut query_mgr);
-
-    let has_dns_routes = monitors.iter().any(|m| !m.dns_servers.is_empty());
-    if has_dns_routes {
-        info!(
-            "Per-WAN upstream DNS route pinning enabled (FIB /32 metric {}; zero impact on local port 53 / third-party DNS software)",
-            netlink::route::DNS_ROUTE_METRIC
-        );
-    }
-    if config.probe_mode == ProbeMode::Dns
-        || monitors.iter().any(|m| m.probe_mode == ProbeMode::Dns)
-    {
-        info!(
-            "DNS query health probing active (domain: {})",
-            config.dns_probe_domain
-        );
-    }
-    if let Some(ref resolv_path) = config.dns_resolv_file {
-        if dns::is_system_resolv_path(resolv_path) {
-            warn!(
-                "dns_resolv_file is set to system path '{resolv_path}': this may overwrite files \
-                 managed by dnsmasq / third-party DNS software (AdGuardHome, SmartDNS, MosDNS). \
-                 Consider using an independent path such as /tmp/mwan4_resolv.conf."
-            );
-        } else {
-            info!("Healthy WAN DNS list will be exported to: {resolv_path}");
-        }
-    }
-
-    let dns_forwarder = if config.dns_listen_port > 0 {
-        if config.dns_listen_port == 53 {
-            warn!(
-                "dns_listen_port is set to 53: this may conflict with dnsmasq / AdGuardHome / \
-                 SmartDNS / MosDNS; consider using an independent port such as 5354"
-            );
-        }
-        let bind_ip: std::net::IpAddr = config
-            .dns_listen_addr
-            .parse()
-            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        let bind_addr = std::net::SocketAddr::new(bind_ip, config.dns_listen_port);
-        match dns::spawn_dns_forwarder(
-            bind_addr,
-            Duration::from_millis(config.dns_forward_timeout_ms),
-            build_dns_upstreams(&monitors),
-        )
-        .await
-        {
-            Ok(handle) => Some(handle),
-            Err(e) => {
-                error!(
-                    "Failed to start built-in DNS forwarder on {bind_addr}: {e} \
-                     (port already in use by another DNS service?); continuing without DNS forwarding"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let dns_listen_display: Option<String> =
-        dns_forwarder.as_ref().map(|h| h.local_addr.to_string());
-    let mut last_dns_upstreams: Option<Vec<dns::DnsUpstreamWan>> = None;
 
     let has_ipv6 = monitors.iter().any(|m| m.gateway6.is_some());
     if has_ipv6 {
@@ -1024,12 +1052,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut sigterm, mut sigint) = install_signal_handlers();
     let mut link_watch = install_link_watcher();
 
+    let daemon_started = Instant::now();
     let mut tick_count: u64 = 0;
     // None = 尚未下发过任何路由，避免开机第一次探测就删掉别人（netifd）的预设路由。
     let mut last_active_ifindexes: Option<Vec<u32>> = None;
     let mut last_active_slots: Vec<bool> = vec![false; monitors.len()];
-    // 内核调度表里上一次的成员集合（up_primary，含降级线）：离开的成员必须先清 conntrack。
-    let mut last_kmod_members: Vec<bool> = vec![false; monitors.len()];
+    // nft 调度表里上一次的成员集合（所有 Up 线，含降级/备用）：离开的成员必须先清 conntrack（并通知 NSS/ECM 驱逐硬件流）。
+    let mut last_nft_members: Vec<bool> = vec![false; monitors.len()];
     // v6 更新入队失败时暂存重试，否则 need_apply 变回 false 后会永久丢失。
     let mut v6_pending: Option<Vec<ActiveWanRouteV6>> = None;
     let mut probe_paths_dirty = true;
@@ -1058,16 +1087,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut policies_inflight = false;
     let mut policies_retry_at: u64 = 0;
     let mut last_policy_signature: Option<Vec<PolicyRule>> = None;
-    let mut fwmark_dirty = kmod_present;
+    let mut fwmark_dirty = nft_active;
     let mut fwmark_inflight = false;
     let mut fwmark_retry_at: u64 = 0;
     let mut last_fwmark_signature: Option<Vec<FwmarkRule>> = None;
-    let mut last_kmod_payload: Option<String> = None;
-    let mut dns_routes_dirty = has_dns_routes;
-    let mut dns_routes_inflight = false;
-    let mut dns_routes_retry_at: u64 = 0;
-    let mut last_dns_signature: Option<Vec<DnsRoute>> = None;
-    let mut last_resolv_written: Option<Vec<(std::net::Ipv4Addr, String)>> = None;
+    let mut nft_dirty = nft_active;
+    let mut nft_inflight = false;
+    let mut nft_retry_at: u64 = 0;
+    let mut last_nft_script: Option<String> = None;
+    let mut last_nft_v4_slots: usize = 0;
+    let mut last_nft_v6_slots: usize = 0;
 
     info!("mwan4 event loop running. Press Ctrl+C to terminate.");
 
@@ -1109,31 +1138,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if params_changed || default_route_changed {
                         v4_apply_dirty = true;
                         probe_paths_dirty = true;
-                        dns_routes_dirty = true;
                     }
                 }
                 if ifindex_changed {
+                    v4_apply_dirty = true;
                     probe_paths_dirty = true;
+                    policies_dirty = true;
+                    if nft_active {
+                        fwmark_dirty = true;
+                        nft_dirty = true;
+                    }
                 }
             }
             _ = ticker.tick() => {
                 tick_count += 1;
 
-                // 哈希粒度定期自我修复：启动只写一次，被改回 L3 后状态档会一直显示旧值。
+                // 哈希粒度定期自我修复（覆盖 IPv4 与 IPv6）：启动只写一次，被外部脚本改回 L3 后自动恢复。
                 if tick_count % HASH_RECHECK_TICKS == 0 {
-                    let now = read_effective_hash_v4();
-                    if !hash_policy_matches(config.multipath_hash_policy, now.policy) {
+                    let now_v4 = read_effective_hash_v4();
+                    let v4_drifted = !hash_policy_matches(config.multipath_hash_policy, now_v4.policy);
+                    let v6_drifted = has_ipv6
+                        && !hash_policy_matches(
+                            config.multipath_hash_policy,
+                            read_sysctl_u8("/proc/sys/net/ipv6/fib_multipath_hash_policy"),
+                        );
+                    if v4_drifted || v6_drifted {
                         warn!(
-                            "Multipath hash granularity drifted (policy {:?} -> want {:?}); \
+                            "Multipath hash granularity drifted (v4={:?}, v6_drifted={v6_drifted}, want {:?}); \
                              re-applying, otherwise connections to the same destination IP \
                              collapse onto a single WAN",
-                            now.policy,
+                            now_v4.policy,
                             config.multipath_hash_policy.map(|p| p.sysctl_value())
                         );
                         let _ = apply_multipath_hash(config.multipath_hash_policy, has_ipv6);
                         effective_hash_v4 = read_effective_hash_v4();
                     } else {
-                        effective_hash_v4 = now;
+                        effective_hash_v4 = now_v4;
                     }
                 }
 
@@ -1231,17 +1271,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 fwmark_retry_at = tick_count + 6;
                             }
                         }
-                        NetlinkOp::DnsRoutes => {
-                            dns_routes_inflight = false;
+                        NetlinkOp::NftRules => {
+                            nft_inflight = false;
                             if !outcome.ok {
-                                dns_routes_dirty = true;
-                                dns_routes_retry_at = tick_count + 6;
+                                nft_dirty = true;
+                                nft_retry_at = tick_count + 6;
                             }
                         }
                     }
                 }
 
-                // worker 意外结束只会得到 Disconnected，必须告警并清 inflight，否则旗标永远卡住。
+                // worker 意外结束只会得到 Disconnected：退出让 procd 重启恢复，避免僵尸进程持续写出「运行中」状态。
                 if !netlink_worker_gone
                     && matches!(
                         netlink_rx.try_recv(),
@@ -1250,9 +1290,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     netlink_worker_gone = true;
                     error!(
-                        "Netlink worker exited unexpectedly; kernel routes and conntrack will no \
-                         longer be updated until the service is restarted"
+                        "Netlink worker exited unexpectedly; exiting with error so service manager can respawn mwan4"
                     );
+                    break;
                 }
 
                 if !link_watch_active(&link_watch) && tick_count >= link_watch_retry_at {
@@ -1288,8 +1328,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         probe_timeout,
                         monitor.preferred_target,
                         monitor.lqe.consecutive_timeouts > 0,
-                        monitor.probe_mode,
-                        &config.dns_probe_domain,
                     ));
                 }
                 let samples = futures_util::future::join_all(probe_futs).await;
@@ -1386,20 +1424,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
+                let mut any_reindexed = false;
                 for monitor in monitors.iter_mut() {
                     if monitor.ifindex == 0 && refresh_ifindex(monitor, "retry after startup") {
                         info!(
-                            "Resolved ifindex for {}: {}",
-                            monitor.ifname, monitor.ifindex
+                            "Resolved ifindex for {} (dev {}): {}",
+                            monitor.config_name, monitor.ifname, monitor.ifindex
                         );
-                        probe_paths_dirty = true;
+                        monitor.refresh_cached_ip();
+                        any_reindexed = true;
                     }
                 }
 
                 if tick_count % IFINDEX_REFRESH_TICKS == 0
                     && refresh_interface_state(&mut monitors, "periodic refresh")
                 {
+                    any_reindexed = true;
+                }
+                if any_reindexed {
+                    let _ = refresh_dynamic_link_params(&mut monitors, &mut query_mgr);
+                    v4_apply_dirty = true;
                     probe_paths_dirty = true;
+                    policies_dirty = true;
+                    if nft_active {
+                        fwmark_dirty = true;
+                        nft_dirty = true;
+                    }
                 }
 
                 // 存活线 metric 相同 → 全进 ECMP 分流；不同 → 只下发 metric 最小者（主备）。
@@ -1445,25 +1495,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     up_primary(m) && (!m.lqe.is_degraded() || degrade_fallback_slot == Some(slot))
                 };
 
-                // 内核调度表里「仍持有既有连接」的成员：只要网卡还是 Up 就不能撤表——撤表会让
-                // 它的既有连接失去出口。是否接新流由 is_active 单独控制（ineligible），所以
-                // 降级线与非主用备用线都留在表里，只是不再分到新流。
-                let kmod_attached = |m: &WanMonitor| m.lqe.state == LinkState::Up && m.ifindex != 0;
+                // nft 调度表里「仍持有既有连接」的成员：只要网卡还是 Up 就不能撤表——撤表会让
+                // 它的既有连接失去出口。是否接新流由 is_active 单独控制（eligible_v4 / eligible_v6），
+                // 所以降级线与非主用备用线都留在表里保留 ct mark 回标，只是不再分到新流。
+                let nft_attached = |m: &WanMonitor| m.lqe.state == LinkState::Up && m.ifindex != 0;
 
                 let stats_now = Instant::now();
                 sample_all_interface_rates(&mut monitors, stats_now);
 
-                // 动态权重（quality / aggregate / load_aware，含容量比例）每次变更都会重下 ECMP 路由，故受限速约束。
-                // 动态因子的唯一作用是把流量在成员之间挪动：只有一个成员时权重毫无意义
-                // （240 个 bucket 全指向同一个 nexthop），却会让预设路由被反复重下（实测单线每 2 秒一次）。
+                // 动态权重（quality / aggregate / load_aware，含容量比例）受限速约束；
+                // 在 nft_active 模式下，动态权重仅更新 `table inet mwan4` 的新流 vmap，绝不扰动既有连接，
+                // 因此即便内核不支持 Resilient Nexthop（如部分高通 NSS 分支）也完全安全！
                 let dynamic_weights_on = (matches!(
                     config.weight_mode,
                     WeightMode::Quality | WeightMode::Aggregate
                 ) || config.load_aware
                     || config.capacity_weights_on())
                     && monitors.len() >= 2;
-                // standard ECMP 下权重一变就重算整张 multipath hash（实测搬走 24%~39% 既有连线）却搬不动大流量。
-                let dynamic_factors_on = dynamic_factors_allowed(&config, kernel_resilient);
+                let dynamic_factors_on =
+                    dynamic_factors_allowed(&config, kernel_resilient, nft_active);
                 // 必须等 worker 回报实际变体后才告警，否则支援 resilient 的机器会被误报。
                 if dynamic_weights_on
                     && !dynamic_factors_on
@@ -1583,13 +1633,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 // 只有指令真的进伫列才更新 last_active_ifindexes；伫列满则保留旧值让下个 tick 重试。
+                // nft_active 模式下权重变更只更新 `table inet mwan4`，不重写主表 FIB 路由，避免高通 ECM 路由缓存震荡。
                 let route_heartbeat =
                     tick_count % ROUTE_HEARTBEAT_TICKS == 0 && last_active_ifindexes.is_some();
                 let need_apply = (!set_unchanged
-                    || weights_dirty
+                    || (weights_dirty && !nft_active)
                     || (v4_apply_dirty && tick_count >= v4_retry_at)
                     || route_heartbeat)
                     && !v4_apply_inflight;
+                if nft_active && weights_dirty {
+                    nft_dirty = true;
+                    weights_dirty = false;
+                }
 
                 if need_apply {
                     let new_set: Vec<u32> = monitors
@@ -1670,12 +1725,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             weights_dirty = false;
 
                             // 清理名单仅包含「刚刚退出活跃集合」的成员：
-                            // 在 resilient nexthop group 与 standard ECMP 下，离开 ECMP 的 WAN 其既有 NAT/masquerade
-                            // conntrack 记录会继续把回包/后续发包导向错误出口并触发 uRPF 丢包造成断流；
-                            // 只清理退出成员的旧 IP，不波及仍在健康承载的 WAN。
+                            // 在 resilient nexthop group 与 standard ECMP 下，离开 ECMP 的 WAN（含降级退出）
+                            // 其既有 NAT/masquerade conntrack 记录会继续把回包/后续发包导向错误出口并触发 uRPF 丢包造成断流；
+                            // 仅清理离开成员的旧 IP，绝不波及仍在健康承载或新加入的 WAN。
                             if !set_unchanged
                                 && config.flush_conntrack_on_switch
-                                && !kernel_resilient
                                 && last_active_ifindexes.is_some()
                             {
                                 flush_pending.extend(
@@ -1685,7 +1739,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .filter(|(slot, m)| {
                                             let was_active =
                                                 last_active_slots.get(*slot).copied().unwrap_or(false);
-                                            was_active && !is_active(*slot, m)
+                                            // nft 模式下仍挂载在 ct mark 回标里的降级/备用 WAN 保留既有连接，
+                                            // 不在 ECMP 切换分支误清 conntrack（真正 DOWN 离开 nft 时由下方 leaving_members 清理）。
+                                            let preserved_by_nft =
+                                                nft_active && nft_attached(m);
+                                            was_active && !is_active(*slot, m) && !preserved_by_nft
                                         })
                                         .map(|(idx, _)| (idx, false)),
                                 );
@@ -1732,7 +1790,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if tick_count % PROBE_PATH_REFRESH_TICKS == 0 {
                     if refresh_dynamic_link_params(&mut monitors, &mut query_mgr) {
                         v4_apply_dirty = true;
-                        dns_routes_dirty = true;
                     }
                     probe_paths_dirty = true;
                 }
@@ -1845,6 +1902,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ifname: m.ifname.clone(),
                             ifindex: m.ifindex,
                             gateway: m.gateway,
+                            gateway6: m.gateway6,
                             targets: m
                                 .targets
                                 .iter()
@@ -1922,23 +1980,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // 若加载了内核态精细分流模块（kmod-mwan4-sched），同步 fwmark 规则与调度表。
+                // 若启用极简 nftables 首包 ct mark 引擎，同步 fwmark -> 单路径表规则与 `table inet mwan4`。
                 //
-                // ⚠️ 成员集合用 kmod_attached（所有 Up 线，含降级/备用）而不是 is_active：
-                // kmod 的既有连接靠 ct->mark 黏在原 WAN，而 conntrack 的 SNAT 绑定不会随
-                // mark 改变；若「降级/非主用」就把 WAN 从内核表里删掉，既有连接会被迫改走
-                // 别的出口、带着旧 WAN 源 IP 出门（上游丢包 / 回包黑洞）。这类线只标记
-                // ineligible（内核跳过新流），只有真正 DOWN / ifindex 消失才撤表，且撤表前
-                // 先清该 WAN 的 conntrack。
-                if kmod_present {
+                // ⚠️ 成员集合用 nft_attached（所有 Up 线，含降级/备用）而不是 is_active：
+                // 既有连接靠 ct mark 黏在原 WAN，降级/非主用线继续保留 ct mark 回标与 fwmark 规则，
+                // 仅从新流 vmap 中排除（eligible=false）；只有真正 DOWN / ifindex 消失才撤表，
+                // 且撤表前先清该 WAN 的 conntrack（触发高通 ECM 同步驱逐 NSS 硬件流）。
+                if nft_active {
                     if tick_count % PROBE_PATH_REFRESH_TICKS == 0 {
                         fwmark_dirty = true;
+                        if !nft::table_exists() {
+                            warn!(
+                                "nftables table inet {} disappeared (external firewall flush?); re-applying",
+                                nft::NFT_TABLE_NAME
+                            );
+                            last_nft_script = None;
+                            nft_dirty = true;
+                        }
                     }
 
-                    let kmod_members: Vec<bool> = monitors.iter().map(kmod_attached).collect();
+                    let nft_members: Vec<bool> = monitors.iter().map(nft_attached).collect();
                     if config.flush_conntrack_on_switch {
                         let leaving: Vec<(usize, bool)> =
-                            leaving_members(&last_kmod_members, &kmod_members)
+                            leaving_members(&last_nft_members, &nft_members)
                                 .into_iter()
                                 .map(|slot| (slot, false))
                                 .collect();
@@ -1953,20 +2017,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                    last_kmod_members.clone_from(&kmod_members);
+                    let members_changed = last_nft_members != nft_members;
+                    last_nft_members.clone_from(&nft_members);
 
-                    let fwmark_wanted: Vec<FwmarkRule> = monitors
-                        .iter()
-                        .enumerate()
-                        .filter(|(slot, _)| kmod_members[*slot])
-                        .map(|(slot, m)| FwmarkRule {
+                    let mut fwmark_wanted: Vec<FwmarkRule> = Vec::with_capacity(monitors.len() * 2);
+                    for (slot, m) in monitors.iter().enumerate() {
+                        if !nft_members[slot] {
+                            continue;
+                        }
+                        fwmark_wanted.push(FwmarkRule {
+                            family: AF_INET,
                             ifname: m.ifname.clone(),
                             table: PROBE_TABLE_BASE + slot as u32,
                             priority: FWMARK_RULE_PRIORITY_BASE + slot as u32,
-                            fwmark: kmod::fwmark_for_slot(slot),
-                            fwmask: kmod::FWMARK_MASK,
-                        })
-                        .collect();
+                            fwmark: nft::fwmark_for_slot(slot),
+                            fwmask: nft::FWMARK_MASK,
+                        });
+                        if has_ipv6 && m.gateway6.is_some() {
+                            fwmark_wanted.push(FwmarkRule {
+                                family: AF_INET6,
+                                ifname: m.ifname.clone(),
+                                table: PROBE_TABLE_BASE + slot as u32,
+                                priority: FWMARK_RULE_PRIORITY_BASE + slot as u32,
+                                fwmark: nft::fwmark_for_slot(slot),
+                                fwmask: nft::FWMARK_MASK,
+                            });
+                        }
+                    }
                     let fwmark_changed =
                         last_fwmark_signature.as_deref() != Some(fwmark_wanted.as_slice());
                     if (fwmark_changed || fwmark_dirty)
@@ -1989,123 +2066,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
 
-                    if tick_count % 2 == 0 || state_changed || fwmark_changed {
-                        let kmod_wans: Vec<kmod::KmodWanSpec> = monitors
+                    if (nft_dirty || state_changed || fwmark_changed || members_changed)
+                        && !nft_inflight
+                        && tick_count >= nft_retry_at
+                    {
+                        let nft_wans: Vec<nft::NftWanSpec> = monitors
                             .iter()
                             .enumerate()
-                            .filter(|(slot, _)| kmod_members[*slot])
-                            .map(|(slot, m)| kmod::KmodWanSpec {
-                                name: m.ifname.clone(),
-                                ifindex: m.ifindex,
-                                fwmark: kmod::fwmark_for_slot(slot),
-                                weight: m.effective_weight.max(1),
-                                down_kbps: m
-                                    .down_bps_capacity
-                                    .map(|b| (b / 1000.0).round() as u64)
-                                    .unwrap_or(0),
-                                up_kbps: m
-                                    .up_bps_capacity
-                                    .map(|b| (b / 1000.0).round() as u64)
-                                    .unwrap_or(0),
-                                rtt_us: m
-                                    .lqe
-                                    .rtt_ewma_ms
-                                    .map(|ms| (ms * 1000.0).round() as u32)
-                                    .unwrap_or(0),
-                                loss_pm: (m.lqe.loss_rate() * 1000.0).round() as u32,
-                                ineligible: !is_active(slot, m),
+                            .filter(|(slot, _)| nft_members[*slot])
+                            .map(|(slot, m)| {
+                                let elig_v4 = is_active(slot, m);
+                                let elig_v6 = elig_v4 && has_ipv6 && m.gateway6.is_some();
+                                nft::NftWanSpec {
+                                    slot,
+                                    ifname: m.ifname.clone(),
+                                    fwmark: nft::fwmark_for_slot(slot),
+                                    weight: m.effective_weight.max(1),
+                                    eligible_v4: elig_v4,
+                                    eligible_v6: elig_v6,
+                                }
                             })
                             .collect();
-                        // 选择算法与 weight_mode 解耦：weight_mode 只决定「权重」，不是
-                        // 「全押最低 RTT」。内核 BALANCED 分数本身已含丢包/严重 RTT 惩罚，
-                        // 再叠加 utilization 与权重；对 quality/aggregate 也照常分摊。
-                        let kmod_mode = if kmod_wans.len() >= 2 {
-                            kmod::KMOD_MODE_BALANCED
-                        } else {
-                            kmod::KMOD_MODE_OFF
-                        };
-                        let fastlane = config.latency_fastlane;
-                        let affinity_ttl = config.game_affinity_ttl_secs;
-                        let payload = kmod::format_payload(
-                            kmod_mode,
-                            fastlane,
-                            kmod_game_affinity,
-                            affinity_ttl,
-                            &kmod_wans,
-                        );
-                        if last_kmod_payload.as_deref() != Some(payload.as_str()) {
-                            match kmod::sync_kernel_scheduler(
-                                kmod_mode,
-                                fastlane,
-                                kmod_game_affinity,
-                                affinity_ttl,
-                                &kmod_wans,
-                            ) {
+                        let v4_slots = nft::build_swrr_slots(
+                            &nft_wans
+                                .iter()
+                                .filter(|w| w.eligible_v4)
+                                .map(|w| (w.slot, w.weight))
+                                .collect::<Vec<_>>(),
+                        )
+                        .len();
+                        let v6_slots = nft::build_swrr_slots(
+                            &nft_wans
+                                .iter()
+                                .filter(|w| w.eligible_v6)
+                                .map(|w| (w.slot, w.weight))
+                                .collect::<Vec<_>>(),
+                        )
+                        .len();
+                        let script = nft::render_ruleset(config.nft_balance_mode, &nft_wans);
+                        if last_nft_script.as_deref() != Some(script.as_str()) {
+                            match netlink_tx.try_send(NetlinkCmd::SyncNft(script.clone())) {
                                 Ok(()) => {
-                                    last_kmod_payload = Some(payload);
+                                    nft_inflight = true;
+                                    nft_dirty = false;
+                                    last_nft_script = Some(script);
+                                    last_nft_v4_slots = v4_slots;
+                                    last_nft_v6_slots = v6_slots;
                                 }
-                                Err(e) => {
-                                    debug!("Failed to update {}: {e}", kmod::PROC_PATH);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 同步内置 DNS 转发器的健康上游清单（仅在 dns_listen_port > 0 且成功绑定时启用）。
-                if let Some(ref fwd) = dns_forwarder {
-                    let upstreams = build_dns_upstreams(&monitors);
-                    if last_dns_upstreams.as_ref() != Some(&upstreams) {
-                        let _ = fwd.upstream_tx.send(upstreams.clone());
-                        last_dns_upstreams = Some(upstreams);
-                    }
-                }
-
-                // 每 WAN 上游 DNS `/32` 出口绑定路由：仅在配置了 dns_servers 时启用，不碰本地 53 端口与第三方 DNS 配置。
-                if has_dns_routes {
-                    if tick_count % PROBE_PATH_REFRESH_TICKS == 0 {
-                        dns_routes_dirty = true;
-                    }
-                    let dns_wanted = build_dns_routes(&monitors);
-                    let dns_changed =
-                        last_dns_signature.as_deref() != Some(dns_wanted.as_slice());
-                    if (dns_changed || dns_routes_dirty)
-                        && !dns_routes_inflight
-                        && tick_count >= dns_routes_retry_at
-                    {
-                        debug!(
-                            "DNS host route sync queued: {} pinned server(s)",
-                            dns_wanted.len()
-                        );
-                        match netlink_tx.try_send(NetlinkCmd::SetDnsRoutes(dns_wanted.clone())) {
-                            Ok(()) => {
-                                dns_routes_inflight = true;
-                                dns_routes_dirty = false;
-                                last_dns_signature = Some(dns_wanted.clone());
-                            }
-                            Err(err) => {
-                                debug!("DNS host route update still queued; will retry next tick: {err}");
-                            }
-                        }
-                    }
-                    if let Some(ref resolv_path) = config.dns_resolv_file {
-                        let sig: Vec<(std::net::Ipv4Addr, String)> = dns_wanted
-                            .iter()
-                            .map(|r| (r.server, r.ifname.clone()))
-                            .collect();
-                        if last_resolv_written.as_ref() != Some(&sig) {
-                            match dns::write_resolv_file_atomic(resolv_path, &dns_wanted) {
-                                Ok(()) => {
+                                Err(err) => {
                                     debug!(
-                                        "Updated DNS resolv export at {resolv_path} ({} server(s))",
-                                        dns_wanted.len()
+                                        "nftables ruleset update still queued; will retry next tick: {err}"
                                     );
-                                    last_resolv_written = Some(sig);
-                                }
-                                Err(e) => {
-                                    warn!("Failed to write dns_resolv_file '{resolv_path}': {e}");
                                 }
                             }
+                        } else {
+                            nft_dirty = false;
                         }
                     }
                 }
@@ -2142,20 +2157,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
 
-                if tick_count % 2 == 0 || state_changed {
+                if tick_count == 1 || tick_count % 2 == 0 || state_changed {
                     let active_names: Vec<&str> = monitors
                         .iter()
                         .enumerate()
                         .filter(|(slot, m)| is_active(*slot, m))
-                        .map(|(_, m)| m.ifname.as_str())
+                        .map(|(_, m)| m.config_name.as_str())
                         .collect();
                     let route_desc = build_route_desc(&monitors, &active_names);
+                    let ecmp_variant = if !kernel_variant_known {
+                        "none"
+                    } else if kernel_resilient {
+                        "resilient"
+                    } else {
+                        "standard"
+                    };
                     write_status_file(
                         &monitors,
                         &route_desc,
                         &config,
                         effective_hash_v4,
-                        dns_listen_display.as_deref(),
+                        daemon_started.elapsed().as_secs(),
+                        ecmp_variant,
+                        nft_available,
+                        nft_active,
+                        last_nft_v4_slots,
+                        last_nft_v6_slots,
                     );
                 }
 
@@ -2169,37 +2196,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if kmod_present {
-        if let Err(e) = kmod::disable_kernel_scheduler() {
-            warn!("Failed to disable kernel scheduler on shutdown: {e}");
-        }
-    }
-
-    if let Some(fwd) = dns_forwarder {
-        fwd.shutdown().await;
-    }
-
     if config.remove_routes_on_exit {
-        // 移除本程式下发的预设路由；窗口内整台路由器会失去出口，故预设为 false。
-        if let Err(e) = netlink_tx.send(NetlinkCmd::ClearRoutes) {
-            warn!("Failed to request default route cleanup: {e}");
-        }
-    } else {
-        // 预设路由保留，但探针路径、策略规则、fwmark 规则、上游 DNS /32 与隧道 underlay /32 一律拆除，避免残留路由造成黑洞。
-        info!("Leaving the mwan4 default route in place (remove_routes_on_exit = false)");
-        // 策略规则与 fwmark 规则一定要拆：它们指向即将被拆的探针表，留着会让流量黑洞而不是回退 ECMP。
-        if let Err(e) = netlink_tx.send(NetlinkCmd::SetPolicies(Vec::new())) {
-            warn!("Failed to request policy rule cleanup: {e}");
-        }
-        if kmod_present {
+        // 显式要求退出时拆除全部转发规则与预设路由。
+        if nft_active {
+            if let Err(e) = nft::remove_table() {
+                warn!("Failed to remove nftables table on shutdown: {e}");
+            }
             if let Err(e) = netlink_tx.send(NetlinkCmd::SetFwmarkRules(Vec::new())) {
                 warn!("Failed to request fwmark rule cleanup: {e}");
             }
         }
-        if has_dns_routes {
-            if let Err(e) = netlink_tx.send(NetlinkCmd::SetDnsRoutes(Vec::new())) {
-                warn!("Failed to request DNS host route cleanup: {e}");
-            }
+        if let Err(e) = netlink_tx.send(NetlinkCmd::ClearRoutes) {
+            warn!("Failed to request default route cleanup: {e}");
+        }
+    } else if nft_active {
+        // 默认安全退出（remove_routes_on_exit = false）：
+        // 保留 table inet mwan4、fwmark 规则、每 WAN 单路径表与主表默认路由，
+        // 使重启、升级或直接结束 mwan4 均做到 0 断流、0 掉线！
+        // 需要彻底撤除规则时使用 `mwan4 --cleanup`（禁用服务或卸载包时自动执行）。
+        info!(
+            "Leaving nftables table inet {}, fwmark tables, and default route in place \
+             (remove_routes_on_exit = false); active connections remain uninterrupted",
+            nft::NFT_TABLE_NAME
+        );
+    } else {
+        // 纯 FIB ECMP 模式：预设路由保留，探针路径、策略规则与隧道 underlay /32 拆除。
+        info!("Leaving the mwan4 default route in place (remove_routes_on_exit = false)");
+        if let Err(e) = netlink_tx.send(NetlinkCmd::SetPolicies(Vec::new())) {
+            warn!("Failed to request policy rule cleanup: {e}");
         }
         if let Err(e) = netlink_tx.send(NetlinkCmd::SetProbePaths(Vec::new(), false)) {
             warn!("Failed to request probe path cleanup: {e}");
@@ -2216,6 +2240,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(STATUS_FILE);
     let _ = std::fs::remove_file(STATUS_TMP_FILE);
     release_pid_file();
+    if netlink_worker_gone {
+        error!("mwan4 daemon exiting with error due to netlink worker failure.");
+        process::exit(1);
+    }
     info!("mwan4 daemon stopped.");
     Ok(())
 }
@@ -2224,10 +2252,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 const CONNTRACK_FLUSH_DOWN_QUIET: Duration = Duration::from_secs(25);
 
 struct WanMonitor {
+    /// 配置中的接口名称（例如 OpenWrt 逻辑接口名 `wan1` 或直接填写的 `lan1`），用于策略匹配与面板展示。
+    config_name: String,
+    /// 实际 Linux 内核网络设备名（例如 `lan1`、`pppoe-wan1`、`eth0`），用于 Netlink / SO_BINDTODEVICE / `/proc/net/dev`。
     ifname: String,
     ifindex: u32,
     /// 用户显式配置的固定网关；None 时非 P2P 接口会从主表外部默认路由自动同步网关。
     configured_gateway: Option<std::net::Ipv4Addr>,
+    /// 从 OpenWrt `/etc/config/network` 解析出的静态网关兜底（仅当 `configured_gateway` 为 None 时参考）。
+    network_fallback_gateway: Option<std::net::Ipv4Addr>,
     gateway: Option<std::net::Ipv4Addr>,
     gateway6: Option<std::net::Ipv6Addr>,
     metric: u32,
@@ -2248,8 +2281,6 @@ struct WanMonitor {
     down_bps_capacity: Option<f64>,
     up_bps_capacity: Option<f64>,
     targets: Vec<std::net::SocketAddr>,
-    probe_mode: ProbeMode,
-    dns_servers: Vec<DnsServer>,
     preferred_target: usize,
     /// 用户显式配置的 underlay 对端列表；为空时对 VXLAN 接口自动通过 Netlink 解析 IFLA_VXLAN_REMOTE。
     configured_underlay_targets: Vec<std::net::Ipv4Addr>,
@@ -2317,10 +2348,10 @@ fn refresh_dynamic_link_params(
                     match map.get(&m.ifindex).copied() {
                         Some(gw) => Some(gw),
                         None if !interface_oper_usable(&m.ifname) => None,
-                        None => m.gateway,
+                        None => m.gateway.or(m.network_fallback_gateway),
                     }
                 } else {
-                    m.gateway
+                    m.gateway.or(m.network_fallback_gateway)
                 };
             if new_gw != m.gateway {
                 if let Some(gw) = new_gw {
@@ -2367,53 +2398,6 @@ fn reset_failed_conntrack_markers(monitors: &mut [WanMonitor], failed_ifaces: &[
             monitor.flushed_while_down = false;
         }
     }
-}
-
-fn build_dns_routes(monitors: &[WanMonitor]) -> Vec<DnsRoute> {
-    let candidates: Vec<dns::DnsRouteCandidate<'_>> = monitors
-        .iter()
-        .enumerate()
-        .map(|(slot, m)| dns::DnsRouteCandidate {
-            ifname: &m.ifname,
-            ifindex: m.ifindex,
-            gateway: m.gateway,
-            metric: m.metric,
-            slot,
-            up: m.lqe.state == LinkState::Up,
-            degraded: m.lqe.is_degraded(),
-            dns_servers: &m.dns_servers,
-        })
-        .collect();
-    dns::plan_dns_routes(&candidates)
-}
-
-/// 组装内置 DNS 转发器的当前健康上游 WAN 清单（按未降级 -> metric -> 配置顺序排序；
-/// 优先使用每条 WAN 的 `dns_servers`，未配置时回退到 `probe_targets`）。
-fn build_dns_upstreams(monitors: &[WanMonitor]) -> Vec<dns::DnsUpstreamWan> {
-    let mut out: Vec<dns::DnsUpstreamWan> = monitors
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.lqe.state == LinkState::Up && m.ifindex != 0)
-        .filter_map(|(slot, m)| {
-            let targets: Vec<std::net::SocketAddr> = if !m.dns_servers.is_empty() {
-                m.dns_servers.iter().map(|s| s.socket_addr()).collect()
-            } else {
-                m.targets.clone()
-            };
-            if targets.is_empty() {
-                return None;
-            }
-            Some(dns::DnsUpstreamWan {
-                ifname: m.ifname.clone(),
-                degraded: m.lqe.is_degraded(),
-                metric: m.metric,
-                slot,
-                targets,
-            })
-        })
-        .collect();
-    out.sort_by_key(|u| (u.degraded, u.metric, u.slot));
-    out
 }
 
 /// 上一次在内核调度表里、这一次已离开的 WAN 槽位。
@@ -2493,7 +2477,7 @@ fn build_route_desc(monitors: &[WanMonitor], active_names: &[&str]) -> String {
             let max_cfg_metric = monitors.iter().map(|m| m.metric).max().unwrap_or(1);
             let my_metric = monitors
                 .iter()
-                .find(|m| m.ifname == active_wan)
+                .find(|m| m.config_name == active_wan || m.ifname == active_wan)
                 .map_or(1, |m| m.metric);
 
             if min_cfg_metric != max_cfg_metric {
@@ -2513,6 +2497,8 @@ fn build_route_desc(monitors: &[WanMonitor], active_names: &[&str]) -> String {
 #[derive(serde::Serialize)]
 struct InterfaceStatus {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
     state: String,
     ip: Option<String>,
     gateway: String,
@@ -2521,6 +2507,10 @@ struct InterfaceStatus {
     effective_weight: u32,
     tx_bps: f64,
     rx_bps: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_mbps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    up_mbps: Option<f64>,
     load_pct: Option<f64>,
     load_pressure: bool,
     rtt_ms: f64,
@@ -2529,9 +2519,6 @@ struct InterfaceStatus {
     consecutive_successes: usize,
     consecutive_timeouts: usize,
     targets: Vec<String>,
-    probe_mode: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    dns_servers: Vec<String>,
     ifindex: u32,
     last_error: Option<String>,
     local_condition: bool,
@@ -2542,24 +2529,29 @@ struct InterfaceStatus {
 }
 
 #[derive(serde::Serialize)]
-struct DnsStatus {
-    server: String,
-    interface: String,
+struct NftStatus {
+    available: bool,
     active: bool,
+    balance_mode: String,
+    table: String,
+    v4_slots: usize,
+    v6_slots: usize,
 }
 
 #[derive(serde::Serialize)]
 struct DaemonStatus {
+    version: String,
+    uptime_secs: u64,
     updated_at: u64,
     stale_after_secs: u64,
     active_routes: String,
+    ecmp_variant: String,
+    weight_mode: String,
     interfaces: Vec<InterfaceStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     policies: Vec<PolicyStatus>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    dns: Vec<DnsStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    dns_listen: Option<String>,
+    nft: Option<NftStatus>,
     hash: HashStatus,
 }
 
@@ -2778,13 +2770,18 @@ fn apply_multipath_hash(
     applied
 }
 
-/// standard 下权重一变就重算整张 multipath hash（实测搬走 24%~39% 既有连线），却搬不动大流量。
-fn dynamic_factors_allowed(config: &DaemonConfig, kernel_resilient: bool) -> bool {
+/// standard ECMP 下权重一变就重算整张 multipath hash（实测搬走 24%~39% 既有连线）；
+/// 但在 `nft_active` 模式下权重变更只更新新流 vmap，绝不扰动既有连接，因此完全安全。
+fn dynamic_factors_allowed(
+    config: &DaemonConfig,
+    kernel_resilient: bool,
+    nft_active: bool,
+) -> bool {
     let wants_factors = matches!(
         config.weight_mode,
         WeightMode::Quality | WeightMode::Aggregate
     ) || config.load_aware;
-    !wants_factors || config.allow_dynamic_weights_on_standard || kernel_resilient
+    !wants_factors || nft_active || config.allow_dynamic_weights_on_standard || kernel_resilient
 }
 
 /// 权重刻度：整数权重全是 1 时下修会被夹成 1，放大后比例不变（只是刻度变细）。
@@ -3014,12 +3011,8 @@ fn compute_dynamic_weights(
         let max_base = active_bases.iter().copied().fold(0.0_f64, f64::max);
         if min_base.is_finite() && min_base > 0.0 && max_base > 0.0 {
             let want = (resolution as f64 / min_base).max(1.0);
-            // 放大后会把最大权重推过上限就干脆不放大：宁可解析度粗，也不要让比例被 255 夹歪。
-            if max_base * want <= config::MAX_WEIGHT as f64 {
-                want
-            } else {
-                1.0
-            }
+            // 连续缩放到不超过 MAX_WEIGHT 的最大允许倍率（避免大带宽差时陡降回 1.0 导致低速线无法再下调）。
+            (config::MAX_WEIGHT as f64 / max_base).min(want).max(1.0)
         } else {
             1.0
         }
@@ -3083,19 +3076,16 @@ fn compute_dynamic_weights(
 fn build_policy_rules(config: &DaemonConfig, monitors: &[WanMonitor]) -> Vec<PolicyRule> {
     let mut rules = Vec::new();
     for (index, policy) in config.policies.iter().enumerate() {
-        let Some(target) = monitors.iter().find(|m| m.ifname == policy.interface) else {
+        let Some((slot, target)) = monitors
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.config_name == policy.interface || m.ifname == policy.interface)
+        else {
             continue;
         };
         if target.lqe.state != LinkState::Up || target.ifindex == 0 {
             continue;
         }
-        let Some(slot) = config
-            .interfaces
-            .iter()
-            .position(|i| i.name == policy.interface)
-        else {
-            continue;
-        };
         let priority = policy
             .priority
             .unwrap_or(POLICY_RULE_PRIORITY_BASE + index as u32);
@@ -3286,12 +3276,18 @@ fn has_kernel_ipv6_default_route(table: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_status_file(
     monitors: &[WanMonitor],
     active_routes: &str,
     config: &DaemonConfig,
     hash: EffectiveHash,
-    dns_listen: Option<&str>,
+    uptime_secs: u64,
+    ecmp_variant: &str,
+    nft_available: bool,
+    nft_active: bool,
+    nft_v4_slots: usize,
+    nft_v6_slots: usize,
 ) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3300,8 +3296,10 @@ fn write_status_file(
 
     let mut iface_statuses = Vec::with_capacity(monitors.len());
     for m in monitors {
+        let device = (m.ifname != m.config_name).then(|| m.ifname.clone());
         iface_statuses.push(InterfaceStatus {
-            name: m.ifname.clone(),
+            name: m.config_name.clone(),
+            device,
             state: m.lqe.state.to_string(),
             ip: m.cached_ip.map(|ip| ip.to_string()),
             gateway: m.gateway.map_or_else(|| "-".to_string(), |g| g.to_string()),
@@ -3310,6 +3308,8 @@ fn write_status_file(
             effective_weight: m.effective_weight,
             tx_bps: (m.tx_bps * 100.0).round() / 100.0,
             rx_bps: (m.rx_bps * 100.0).round() / 100.0,
+            max_mbps: m.down_bps_capacity.map(|b| (b / 10_000.0).round() / 100.0),
+            up_mbps: m.up_bps_capacity.map(|b| (b / 10_000.0).round() / 100.0),
             load_pct: load_utilization(m).map(|u| (u * 10000.0).round() / 100.0),
             load_pressure: m.load_pressure_active,
             rtt_ms: (m.lqe.rtt_ewma_ms.unwrap_or(0.0) * 100.0).round() / 100.0,
@@ -3318,8 +3318,6 @@ fn write_status_file(
             consecutive_successes: m.lqe.consecutive_successes,
             consecutive_timeouts: m.lqe.consecutive_timeouts,
             targets: m.targets.iter().map(|t| t.to_string()).collect(),
-            probe_mode: m.probe_mode.as_str().to_string(),
-            dns_servers: m.dns_servers.iter().map(|ip| ip.to_string()).collect(),
             ifindex: m.ifindex,
             last_error: m.last_probe_error.clone(),
             local_condition: m.last_error_is_local || m.probe_path_missing,
@@ -3350,38 +3348,35 @@ fn write_status_file(
         })
         .collect();
 
-    let dns_routes = build_dns_routes(monitors);
-    let mut dns_statuses: Vec<DnsStatus> = Vec::new();
-    let mut seen_dns = std::collections::HashSet::new();
-    for m in monitors {
-        for server in &m.dns_servers {
-            if !seen_dns.insert(server.ip) {
-                continue;
-            }
-            if let Some(active) = dns_routes.iter().find(|r| r.server == server.ip) {
-                dns_statuses.push(DnsStatus {
-                    server: server.to_string(),
-                    interface: active.ifname.clone(),
-                    active: true,
-                });
-            } else {
-                dns_statuses.push(DnsStatus {
-                    server: server.to_string(),
-                    interface: m.ifname.clone(),
-                    active: false,
-                });
-            }
-        }
-    }
+    let weight_mode_str = match config.weight_mode {
+        WeightMode::Static => "static",
+        WeightMode::Quality => "quality",
+        WeightMode::Aggregate => "aggregate",
+    };
 
+    let nft_status = Some(NftStatus {
+        available: nft_available,
+        active: nft_active,
+        balance_mode: config.nft_balance_mode.as_str().to_string(),
+        table: format!("inet {}", nft::NFT_TABLE_NAME),
+        v4_slots: nft_v4_slots,
+        v6_slots: nft_v6_slots,
+    });
+
+    let stale_after_secs = ((config.check_interval_ms.saturating_mul(2)) / 1000)
+        .saturating_mul(3)
+        .max(STATUS_STALE_SECS);
     let status = DaemonStatus {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs,
         updated_at: now,
-        stale_after_secs: STATUS_STALE_SECS,
+        stale_after_secs,
         active_routes: active_routes.to_string(),
+        ecmp_variant: ecmp_variant.to_string(),
+        weight_mode: weight_mode_str.to_string(),
         interfaces: iface_statuses,
         policies,
-        dns: dns_statuses,
-        dns_listen: dns_listen.map(str::to_string),
+        nft: nft_status,
         hash: HashStatus {
             policy: hash.policy,
             fields: hash.fields,
@@ -3603,9 +3598,11 @@ mod tests {
 
     fn monitor(name: &str, last_flush: Option<Instant>) -> WanMonitor {
         WanMonitor {
+            config_name: name.to_string(),
             ifname: name.to_string(),
             ifindex: 1,
             configured_gateway: None,
+            network_fallback_gateway: None,
             gateway: None,
             gateway6: None,
             metric: 10,
@@ -3623,8 +3620,6 @@ mod tests {
             down_bps_capacity: None,
             up_bps_capacity: None,
             targets: Vec::new(),
-            probe_mode: ProbeMode::Tcp,
-            dns_servers: Vec::new(),
             preferred_target: 0,
             configured_underlay_targets: Vec::new(),
             underlay_targets: Vec::new(),
@@ -4067,26 +4062,28 @@ mod tests {
     }
 
     #[test]
-    fn test_dynamic_factors_gate_requires_resilient_or_opt_in() {
+    fn test_dynamic_factors_gate_requires_resilient_nft_or_opt_in() {
         let cfg = DaemonConfig::default();
-        assert!(dynamic_factors_allowed(&cfg, false));
-        assert!(dynamic_factors_allowed(&cfg, true));
+        assert!(dynamic_factors_allowed(&cfg, false, false));
+        assert!(dynamic_factors_allowed(&cfg, true, false));
 
         let mut quality = DaemonConfig::default();
         quality.weight_mode = WeightMode::Quality;
-        assert!(!dynamic_factors_allowed(&quality, false));
+        assert!(!dynamic_factors_allowed(&quality, false, false));
+        assert!(dynamic_factors_allowed(&quality, false, true));
 
         let mut load = DaemonConfig::default();
         load.load_aware = true;
-        assert!(!dynamic_factors_allowed(&load, false));
+        assert!(!dynamic_factors_allowed(&load, false, false));
+        assert!(dynamic_factors_allowed(&load, false, true));
 
-        assert!(dynamic_factors_allowed(&quality, true));
-        assert!(dynamic_factors_allowed(&load, true));
+        assert!(dynamic_factors_allowed(&quality, true, false));
+        assert!(dynamic_factors_allowed(&load, true, false));
 
         let mut override_cfg = DaemonConfig::default();
         override_cfg.load_aware = true;
         override_cfg.allow_dynamic_weights_on_standard = true;
-        assert!(dynamic_factors_allowed(&override_cfg, false));
+        assert!(dynamic_factors_allowed(&override_cfg, false, false));
     }
 
     #[test]
