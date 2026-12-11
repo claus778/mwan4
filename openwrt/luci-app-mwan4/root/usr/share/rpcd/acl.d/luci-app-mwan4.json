@@ -1,6 +1,6 @@
 {
 	"luci-app-mwan4": {
-		"description": "Grant access to MWAN4 configuration and status",
+		"description": "Grant access to MWAN4 configuration, live status, service reload and logs",
 		"read": {
 			"uci": [
 				"mwan4",
@@ -16,22 +16,34 @@
 				"/sys/class/net/*": [
 					"read",
 					"list"
+				],
+				"/sbin/logread": [
+					"exec"
 				]
 			},
 			"ubus": {
 				"service": [
 					"list"
 				],
+				"network.interface": [
+					"dump"
+				],
 				"file": [
 					"read",
-					"list"
+					"list",
+					"exec"
 				]
 			}
 		},
 		"write": {
 			"uci": [
 				"mwan4"
-			]
+			],
+			"file": {
+				"/etc/init.d/mwan4": [
+					"exec"
+				]
+			}
 		}
 	}
 }

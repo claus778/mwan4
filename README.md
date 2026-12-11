@@ -1,7 +1,7 @@
 # MWAN4 (Multi-WAN 4)
 
-面向 Linux / OpenWrt 25+（标准内核 Linux 6.12+）的轻量级多 WAN 分流、聚合与故障转移守护进程（Rust 编写）。  
-基于纯 Linux 原生 FIB（Netlink + ECMP / Resilient Nexthop），**零 nftables / fwmark，100% 兼容 Flow Offload**（不再兼容 OpenWrt 24 及更早版本、旧内核、opkg/ipk 或第三方分支）。
+面向 Linux / OpenWrt（支持高通 NSS / `qca-nss-ecm` 硬件加速与 MTK Flow Offload）的轻量级多 WAN 分流、聚合与故障转移守护进程（Rust 编写）。  
+**零自定义内核模块（无 `.ko`）**：高通 NSS 平台默认采用极简 `nftables` 首包 `ct mark` + 每 WAN 单路径路由表；MTK/标准平台可关闭 `nft_enabled` 使用纯内核 FIB ECMP。控制面与数据面完全解耦，**重启、升级或直接结束 `mwan4` 不断网、不断既有连接**。
 
 ---
 
@@ -9,31 +9,31 @@
 
 | 维度 | 传统 mwan3 | MWAN4 |
 | :--- | :--- | :--- |
-| **转发架构** | `iptables`/`nftables` fwmark + 策略路由 | **纯内核 FIB（Multipath ECMP / Resilient）** |
-| **硬件加速** | ❌ 破坏 Flow Offload / HW NAT | ✅ **原生兼容 Flow Offload**（MT798x / MT7621 / x86） |
-| **控制面** | 频繁 fork Shell / `ip` / `ubus` | **纯 Netlink Socket + `/proc/net/dev`**（零子进程） |
-| **资源占用** | 较高 CPU、数十 MB 内存 | **< 0.1% CPU、< 4 MB RSS** |
-| **故障切换** | 数秒至数十秒 | **< 1 秒**（原子路由替换 + Conntrack 精准清理） |
-| **多线分流** | 静态比例为主 | **240 弹性桶（单/双数 WAN 零偏斜）+ 余量聚合分流** |
+| **转发架构** | 庞大 Shell + 复杂防火墙链 | **极简 `nftables` 首包 `ct mark` + 单路径表（高通 NSS）** 或 **纯内核 FIB ECMP（MTK PPE）** |
+| **硬件加速** | 易产生规则膨胀与维护成本 | ✅ **高通 NSS/ECM 硬件卸载**（`nft_enabled=true`）& **MTK Flow Offload**（`nft_enabled=false`） |
+| **内核依赖** | 无自定义 `.ko` | **零自定义 `.ko`**（跨 Linux 5.4 / 5.15 / 6.1 / 6.6 / 6.12 通用） |
+| **安全退出** | 依赖手工脚本维护 | **控制面与数据面解耦**，直接停止/重启/强杀 `mwan4` 不断网；禁用或卸载时 `--cleanup` 一键清理 |
+| **资源占用** | 较高 CPU、数十 MB 内存 | **< 0.1% CPU、< 4 MB RSS**（纯 Netlink Socket + 原子 `nft -f -`） |
+| **故障切换** | 数秒至数十秒 | **< 1 秒**（原子路由/规则切换 + Conntrack 精准清理通知 ECM 驱逐硬件流） |
 
 ---
 
 ## 核心特性
 
 - **单/双数多 WAN 均衡与轻量聚合分流**
-  - **240 弹性哈希桶**：`ecmp_mode: auto`（针对 OpenWrt 25+ / Linux 6.12+ 原生启用 Resilient Nexthop），240 桶可被 `2/3/4/5/6/8/10/12` 整除，消除单数（3/5 线）与双数多 WAN 的桶分配偏斜；默认 `resilient_idle_timer_secs = 30` + `resilient_unbalanced_timer_secs = 60`，保护活跃流不乱序并在恢复/调权后自动重平衡。
-  - **不打断高速测速的 FIB 更新**：成员权重变更仅通过 `RTM_NEWNEXTHOP` 更新弹性桶而不重复重写路由表项，避免触发 `nf_flow_table` / 硬件 Flow Offload 缓存失效。
-  - **余量感知聚合分流（`weight_mode: "aggregate"`）**：综合各 WAN 剩余空闲带宽与 RTT/丢包动态调整权重，并在多连接场景（多线程下载、P2P、视频分段）持续把新流导向最空闲的健康线路；支持非整数倍带宽精确比例化（如 `300M:200M` → `3:2`）。
-  - **L4 哈希分流（默认 `multipath_hash_policy: "l4"`）**：按五元组打散同一目的 IP 的多条连接，并每 30 秒自检修复被外部脚本改回 L3 的内核参数。
-  - **实验性内核态首包调度（`kmod-mwan4-sched`，默认关闭）**：只有显式设置 `kmod_enabled: true` 且模块版本 ≥ v1.3.0 时才加载；模块用 per-flow fwmark 接管新流。**不建议日常启用**：v1.3.0 的 `ct->mark`/`skb->mark` 与 `game_affinity` 会在 UDP 游戏流、NAT 打洞和权重变动中途改派封包，实测会游戏掉线/重连（`/proc/net/mwan4_sched` 的 `sticky_hits` 持续增长即中招）。默认走原生 ECMP；`latency_fastlane` 同样默认关闭。
-  - **游戏流量组黏性（`game_affinity`，实验性）**：仅在显式启用 `kmod_enabled` 时生效（kmod 默认关闭），同一 LAN 主机出现游戏类 UDP 新流（目的端口不属于 `53/80/123/443`）后建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。该机制会把整组 UDP 流钉在一条可能拥塞/高延迟的 WAN 上，游戏场景建议保持关闭。
+  - **极简 `nftables` 首包 `ct mark` 引擎（默认开启，专为高通 NSS/ECM 设计）**：
+    - 仅在 `inet mwan4 prerouting`（priority `-95`，DNAT 之后、路由之前）对新连接首包打 `ct mark` 与 `meta mark`，绝不碰 `LOCAL_OUT`；
+    - 配套每 WAN 独立单路径路由表（`ip rule fwmark -> table 10000+slot`），让高通 `qca-nss-ecm` 查路由拿到确定唯一的出口并顺利硬件卸载，后续数据包完全绕过 CPU 与 `nftables`；
+    - 新连接采用交错加权轮询（SWRR `numgen inc`）或无状态源+目的哈希（`src_dst`），零有状态缓存、零锁竞争；
+    - 单线期间照常打标，第二条 WAN 恢复时单线既有连接无缝保持；入向 WAN 新连接自动打原路回程标支持端口转发；
+    - 动态权重更新（`quality` / `aggregate` / `load_aware`）仅原子更新 `table inet mwan4` 新流 `vmap`，不扰动既有连接与主表路由，即使在不支持 Resilient Nexthop 的老高通内核上也完全安全。
+  - **纯原生 FIB ECMP 兜底与 MTK 模式（`nft_enabled: false`）**：
+    - 关闭 `nft_enabled` 或系统无 `nft` 命令时，自动切换为纯原生 Linux ECMP / 240 桶 Resilient Nexthop + L4 哈希，零 `nftables` 规则，适配 MTK PPE Flow Offload；
+    - `resilient_unbalanced_timer_secs` 默认为 `0`（不强制踢活跃桶，保护长连接不断流）。
 - **高可靠健康探测（LQE）**
-  - 支持 **TCP SYN** 与 **UDP DNS（RFC 1035）** 双模探测，使用 `SO_BINDTODEVICE` + 每 WAN 独立探针路由表，与主表解耦。
+  - 支持 **TCP SYN** 探测，使用 `SO_BINDTODEVICE` + 每 WAN 独立探针路由表，与主表解耦。
   - 滑动窗口 + EWMA RTT/Jitter + 迟滞防震荡与降级机制（高丢包线路自动移出 ECMP，恢复后自动回归）。
   - 自动清理故障线路的 IPv4 Conntrack；支持隧道 WAN（VXLAN / WireGuard）underlay `/32` 防自环路由。
-- **非侵入式多 WAN DNS（不影响第三方 DNS 软件）**
-  - 默认**不监听 53 端口、不改 dnsmasq、不碰 `/etc/resolv.conf`**，与 AdGuardHome / SmartDNS / MosDNS / OpenClash 零冲突。
-  - 支持每 WAN 专属上游 DNS `/32` 出口绑定（`dns_servers`，支持 `IP` 或 `IP:Port`）、可选独立端口多线 UDP 转发（`dns_listen_port`，默认 `0` 关闭）及可选独立 resolv 文件导出（`dns_resolv_file`）。
 - **策略分流（`policies`）**
   - 基于纯 `ip rule`（`from`/`to` IPv4 CIDR）指向对应 WAN 路由表，目标 WAN 故障时自动回退 ECMP，不影响 Flow Offload。
 - **原生 UCI 命令 + LuCI-JS 管理界面**
@@ -72,9 +72,7 @@ logread -f -e mwan4
 mwan4 uci show                                   # 查看全部配置
 mwan4 uci get global.weight_mode                 # 读取单项
 mwan4 uci set global.weight_mode=aggregate       # 开启聚合分流
-mwan4 uci set global.dns_listen_port=5354        # 开启可选独立端口 DNS 转发
-mwan4 uci add_list wan1.dns_servers=202.96.128.86
-mwan4 uci del_list wan1.dns_servers=202.96.128.86
+mwan4 uci add_list wan1.probe_targets=223.5.5.5:53
 mwan4 uci delete wan2.gateway                    # 留空网关（自动检测）
 mwan4 uci validate                               # 校验配置
 mwan4 uci export-json                            # 导出为 JSON
@@ -97,13 +95,12 @@ mwan4 uci export-json                            # 导出为 JSON
   "recovery_success_count": 3,
   "ecmp_mode": "auto",
   "resilient_idle_timer_secs": 30,
-  "resilient_unbalanced_timer_secs": 60,
+  "resilient_unbalanced_timer_secs": 0,
   "multipath_hash_policy": "l4",
+  "nft_enabled": true,
+  "nft_balance_mode": "flow",
   "weight_mode": "aggregate",
   "load_aware": false,
-  "probe_mode": "tcp",
-  "dns_listen_addr": "127.0.0.1",
-  "dns_listen_port": 0,
   "policies": [],
   "interfaces": [
     {
@@ -112,8 +109,7 @@ mwan4 uci export-json                            # 导出为 JSON
       "metric": 1,
       "weight": 1,
       "max_mbps": 500,
-      "probe_targets": ["223.5.5.5:53", "114.114.114.114:53"],
-      "dns_servers": []
+      "probe_targets": ["223.5.5.5:53", "114.114.114.114:53"]
     },
     {
       "name": "wan2",
@@ -121,8 +117,7 @@ mwan4 uci export-json                            # 导出为 JSON
       "metric": 1,
       "weight": 1,
       "max_mbps": 300,
-      "probe_targets": ["223.5.5.5:53", "114.114.114.114:53"],
-      "dns_servers": []
+      "probe_targets": ["223.5.5.5:53", "114.114.114.114:53"]
     }
   ]
 }
@@ -134,17 +129,12 @@ mwan4 uci export-json                            # 导出为 JSON
 | :--- | :--- | :--- |
 | `ecmp_mode` | `auto` | `auto`（优先 resilient）/ `resilient` / `standard` |
 | `resilient_idle_timer_secs` | `30` | 弹性桶空闲迁移时间（秒，`1..3600`） |
-| `resilient_unbalanced_timer_secs` | `60` | 弹性桶失衡强制迁移时间（秒，`0..3600`，`0` 关闭） |
-| `multipath_hash_policy` | `l4` | `l4`（按连接分流，含 Linux 6.12+ `fields` 掩码 55）/ `l3` / `inner` |
-| `kmod_enabled` | `false` | 实验性内核分流模块（`kmod-mwan4-sched`）总开关；默认关闭，保持原生 ECMP |
-| `latency_fastlane` | `false` | 内核快车道：ICMP/DNS/NTP/SSH 固定最低 RTT 线路（不含 SIP/STUN） |
-| `game_affinity` | `true` | 游戏流量组黏性（仅 `kmod_enabled=true` 时生效）；实验性，建议关闭 |
-| `game_affinity_ttl_secs` | `300` | anchor/pin 静默过期时间（秒，`30..3600`），由活动刷新 |
+| `resilient_unbalanced_timer_secs` | `0` | 弹性桶失衡强制迁移时间（秒，`0..3600`，默认 `0` 关闭以保护活跃连接） |
+| `multipath_hash_policy` | `l4` | 原生 ECMP 哈希策略：`l4`（按连接分流）/ `l3` / `inner` |
+| `nft_enabled` | `true` | 极简 `nftables` 首包 `ct mark` + 单路径表开关（兼容高通 NSS/ECM；设为 `false` 退回纯原生 ECMP） |
+| `nft_balance_mode` | `flow` | `nftables` 新连接调度模式：`flow`（默认，SWRR 交错加权轮询）/ `src_dst`（无状态源+目的 IP 哈希） |
 | `weight_mode` | `static` | `static`（静态/按 `max_mbps`）/ `quality`（品质动态）/ `aggregate`（余量感知聚合分流） |
 | `load_aware` | `false` | 过载分流开关（开启时每条 WAN 需填 `max_mbps`） |
-| `probe_mode` | `tcp` | `tcp`（TCP SYN）或 `dns`（UDP RFC 1035 查询，支持每 WAN 覆写） |
-| `dns_listen_port` | `0` | 内置多线 UDP DNS 转发端口，`0` = 关闭（避免与第三方 DNS 冲突） |
-| `dns_servers` | `[]` | 每 WAN 专属上游 DNS（支持 `IP` 或 `IP:Port`），自动绑定 `/32` 出口路由 |
 | `gateway6` | `null` | 可选 IPv6 网关；配置后同步下发 IPv6 ECMP 路由 |
 | `underlay_targets` | `[]` | 隧道 WAN 对端 IP，自动维护防自环 `/32`（守护进程通过 Netlink 自动探测 VXLAN 对端） |
 
@@ -196,8 +186,14 @@ unshare -Urn sh -c 'MWAN4_NETNS_TEST=1 cargo test --offline -- --ignored netns -
 2. **隧道型 WAN（VXLAN / WireGuard）**：请在 OpenWrt 防火墙 `wan` 区域放行对应的隧道 UDP 端口；若 `underlay_targets` 未自动识别，请手动填写对端 IP 防止自环。
 3. **IPv6 分流**：未填写 `gateway6` 时 MWAN4 不接管 IPv6 路由；IPv6 Conntrack 不按 NAT 源 IP 清理。
 4. **`rp_filter` 建议**：多 WAN（尤其是使用策略分流或共用探针目标时）建议设为 loose 模式：`sysctl -w net.ipv4.conf.all.rp_filter=2`。
-5. **保留路由资源（请勿他用）**：路由表与规则优先级 `10000..10063`（探针）、`9000..9063`（策略分流）、路由协议标记 `proto 77`（`0x4D`），主表专属 metric `42760`（探针 `/32`）、`42761`（underlay `/32`）、`42762`（DNS `/32`）。
-6. **游戏流量组黏性（实验性，需显式 `kmod_enabled=true`）**：以 LAN 主机的一条「游戏类 UDP 新流」（目的端口不在 `53/80/123/443`）为触发，建立该主机的 UDP anchor；其后续游戏类 UDP 流（含多服务器）固定同一 WAN。每个被游戏 UDP 流使用过的目的 IP 存 pin，使该服务器的 TCP/UDP 新流也走同一 WAN。**该机制会把一组 UDP 游戏流钉在单条 WAN 上**；若该线拥塞、丢包或 NAT 端点变化，表现为游戏掉线/重连。2026-11 起 `kmod_enabled` 默认 `false`，原生 ECMP 不会整组钉线；游戏/语音异常时请确认 `/etc/config/mwan4` 的 `kmod_enabled` 为 `0`（或直接删除 kmod 模块）后再重启服务。
+5. **保留路由资源（请勿他用）**：
+   - 规则优先级：`8800..8863`（每 WAN 探针规则）、`8900`（`lookup main suppress_prefixlength 0` 保护 LAN/VLAN/VPN/主机路由不被策略或 fwmark 劫持）、`9000..9063`（策略分流）、`9200..9263`（内核模块 fwmark 路由）；
+   - 路由表号：`10000..10063`（每 WAN 独立表）；
+   - 路由协议标记：`proto 77`（`0x4D`），主表专属 metric `42760`（探针 `/32`）、`42761`（underlay `/32`）。
+6. **高通 NSS 硬件加速与安全退出**：
+   - 高通 NSS/ECM 平台请保持默认 `nft_enabled: true`，并确保固件中的 `qca-nss-ecm` 正常启用（可通过 `cat /sys/kernel/debug/ecm/ecm_db/connections` 验证连接已进入 NSS 硬件加速），且无其他程序占用 fwmark 掩码 `0x00ff0000`；
+   - 默认 `remove_routes_on_exit: false` 下，直接停止/重启/强杀 `mwan4` 会保留 `table inet mwan4`、`fwmark` 规则与单路径表，**不断网、不断既有连接**；
+   - 如需彻底撤除 `mwan4` 下发的 `nftables` 表与 `ip rule`（同时保留主表默认路由），执行 `mwan4 --cleanup` 或 `/etc/init.d/mwan4 cleanup`（在 LuCI 关闭「启用服务」或卸载包时会自动执行）。
 
 ---
 

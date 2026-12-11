@@ -15,6 +15,7 @@ pub const RTM_GETROUTE: u16 = 26;
 // nexthop object + resilient nexthop group（OpenWrt 25+ / Linux 6.12+ 标准特性）
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
+pub const RTM_GETNEXTHOP: u16 = 106;
 
 pub const NLM_F_REQUEST: u16 = 0x01;
 pub const NLM_F_ACK: u16 = 0x04;
@@ -100,9 +101,10 @@ pub const MAX_NEXTHOP_WEIGHT: u32 = 255;
 pub const RTM_NEWRULE: u16 = 32;
 pub const RTM_DELRULE: u16 = 33;
 
-/// enum fib_rule_attr（照 linux/rtnetlink.h 抄：FWMARK=10, TABLE=15, FWMASK=16, OIFNAME=17）
+/// enum fib_rule_attr（照 linux/rtnetlink.h 抄：FWMARK=10, SUPPRESS_PREFIXLEN=14, TABLE=15, FWMASK=16, OIFNAME=17）
 pub const FRA_PRIORITY: u16 = 6;
 pub const FRA_IIFNAME: u16 = 3;
+pub const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
 pub const FRA_OIFNAME: u16 = 17;
 pub const FRA_TABLE: u16 = 15;
 /// 规则来源标记（u8）：清扫只删带此标记的规则，不动 mwan3/VPN 的规则。
@@ -116,10 +118,17 @@ pub const FR_ACT_TO_TBL: u8 = 1;
 
 /// 探针「出向」表号的起点（第 i 张 WAN 用 PROBE_TABLE_BASE + i）
 pub const PROBE_TABLE_BASE: u32 = 10_000;
-/// 探针出向规则的优先序起点（必须小于 main 表的 32766）
-pub const PROBE_RULE_PRIORITY_BASE: u32 = 10_000;
+/// 探针出向规则的优先序起点（仅匹配本机 SO_BINDTODEVICE 套接字，必须高于 suppress_main 与策略规则）
+pub const PROBE_RULE_PRIORITY_BASE: u32 = 8_800;
+/// 旧版本探针规则优先序起点（仅用于启动清扫升级残留）
+const LEGACY_PROBE_RULE_PRIORITY_BASE: u32 = 10_000;
 /// slot 上限（= WAN 数上限），刻意压 64：启动清扫往返次数正比于它。
 pub const PROBE_SLOT_MAX: u32 = 64;
+
+/// `lookup main suppress_prefixlength 0` 保护规则优先序：
+/// 位于探针规则之后、策略与 fwmark 规则之前，确保所有 LAN/VLAN/VPN/underlay /32 与静态路由
+/// 先命中 main 表，仅将默认路由 (0.0.0.0/0, ::/0) 放行给策略分流与内核调度器。
+pub const SUPPRESS_MAIN_RULE_PRIORITY: u32 = 8_900;
 
 // 策略分流规则（fib rule 的 from/to + 目标 WAN 的独立表）：ip rule 前缀匹配即可命中转发封包、无需 fwmark。
 
@@ -127,7 +136,7 @@ pub const PROBE_SLOT_MAX: u32 = 64;
 pub const POLICY_RULE_PRIORITY_BASE: u32 = 9_000;
 /// 策略规则数量上限（含来源/目的展开后的总条数）
 pub const POLICY_SLOT_MAX: u32 = 64;
-/// 内核调度模块 fwmark 路由规则的优先序起点（位于策略分流之后、探针规则之前）
+/// 内核调度模块 fwmark 路由规则的优先序起点（位于策略分流之后）
 pub const FWMARK_RULE_PRIORITY_BASE: u32 = 9_200;
 /// fwmark 路由规则槽位上限（与 PROBE_SLOT_MAX 一致）
 pub const FWMARK_SLOT_MAX: u32 = 64;
@@ -142,52 +151,42 @@ pub const PROBE_MAIN_ROUTE_METRIC: u32 = 42_760;
 /// 隧道 underlay /32 的 metric；与探针分开才能各自精准清扫。
 pub const UNDERLAY_ROUTE_METRIC: u32 = 42_761;
 
-/// 每 WAN 上游 DNS `/32` 出口绑定的 metric；与探针 / underlay 分开才能互不覆盖且各自精准清扫。
-pub const DNS_ROUTE_METRIC: u32 = 42_762;
-
-/// 启动前清扫要删的 metric（探针 + underlay + DNS）：上次留下的出口可能已失效。
-const STARTUP_SWEEP_METRICS: [(u32, &str); 3] = [
+/// 启动前清扫要删的 metric（探针 + underlay）：上次留下的出口可能已失效。
+const STARTUP_SWEEP_METRICS: [(u32, &str); 2] = [
     (PROBE_MAIN_ROUTE_METRIC, "probe"),
     (UNDERLAY_ROUTE_METRIC, "underlay"),
-    (DNS_ROUTE_METRIC, "dns"),
 ];
 
-/// 执行期清扫只扫探针 /32：误删刚装好的 underlay / DNS /32 会破坏隧道防自环或上游 DNS 出口绑定。
+/// 执行期清扫只扫探针 /32：误删刚装好的 underlay /32 会破坏隧道防自环。
 const RUNTIME_SWEEP_METRICS: [(u32, &str); 1] = [(PROBE_MAIN_ROUTE_METRIC, "probe")];
 
 // 编译期钉死以下不变式（改坏会编译失败，而不是上机才发现）。
 const _: () = {
     assert!(PROBE_TABLE_BASE > 255);
     assert!(PROBE_RULE_PRIORITY_BASE > 0);
-    assert!(PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX < 32_766);
-    // 策略规则与 fwmark 规则的保留区段必须互不重叠且完整落在探针规则之前
-    assert!(POLICY_RULE_PRIORITY_BASE > 0);
+    // 规则优先序段严格有序且互不重叠：探针 (8800) < suppress_main (8900) < 策略 (9000) < fwmark (9200) < main (32766)
+    assert!(PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX <= SUPPRESS_MAIN_RULE_PRIORITY);
+    assert!(SUPPRESS_MAIN_RULE_PRIORITY < POLICY_RULE_PRIORITY_BASE);
     assert!(POLICY_RULE_PRIORITY_BASE + POLICY_SLOT_MAX <= FWMARK_RULE_PRIORITY_BASE);
-    assert!(FWMARK_RULE_PRIORITY_BASE + FWMARK_SLOT_MAX <= PROBE_RULE_PRIORITY_BASE);
+    assert!(FWMARK_RULE_PRIORITY_BASE + FWMARK_SLOT_MAX < 32_766);
     assert!(PROBE_MAIN_ROUTE_METRIC != 0);
     // 探针 /32 的 metric 不能落在表号／规则优先序的保留区段里，否则清扫会误删
-    assert!(PROBE_MAIN_ROUTE_METRIC > PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX);
+    assert!(PROBE_MAIN_ROUTE_METRIC > LEGACY_PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX);
     assert!(PROBE_MAIN_ROUTE_METRIC < 0xFFFF_FF00);
     // underlay /32 用另一个 metric：与探针分开才能各自精准清扫
     assert!(UNDERLAY_ROUTE_METRIC != PROBE_MAIN_ROUTE_METRIC);
-    assert!(UNDERLAY_ROUTE_METRIC > PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX);
+    assert!(UNDERLAY_ROUTE_METRIC > LEGACY_PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX);
     assert!(UNDERLAY_ROUTE_METRIC < 0xFFFF_FF00);
-    // DNS /32 用独立 metric：与探针及 underlay 分开，允许同一 IP 兼作探针目标与绑定 DNS
-    assert!(DNS_ROUTE_METRIC != PROBE_MAIN_ROUTE_METRIC);
-    assert!(DNS_ROUTE_METRIC != UNDERLAY_ROUTE_METRIC);
-    assert!(DNS_ROUTE_METRIC > PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX);
-    assert!(DNS_ROUTE_METRIC < 0xFFFF_FF00);
-    // 执行期清扫只能扫探针 /32：误删 underlay/dns 会破坏隧道防自环或 DNS 路由绑定
+    // 执行期清扫只能扫探针 /32：误删 underlay 会破坏隧道防自环
     assert!(RUNTIME_SWEEP_METRICS.len() == 1);
     assert!(RUNTIME_SWEEP_METRICS[0].0 == PROBE_MAIN_ROUTE_METRIC);
     assert!(RUNTIME_SWEEP_METRICS[0].0 != UNDERLAY_ROUTE_METRIC);
-    assert!(RUNTIME_SWEEP_METRICS[0].0 != DNS_ROUTE_METRIC);
-    // 启动清扫三者都要扫（残留的 underlay / dns /32 出口可能已经失效）
-    assert!(STARTUP_SWEEP_METRICS.len() == 3);
+    // 启动清扫两者都要扫（残留的 underlay /32 出口可能已经失效）
+    assert!(STARTUP_SWEEP_METRICS.len() == 2);
 };
 
 /// 等待核心 ACK 的最大轮询次数（配合 socket 上的 SO_RCVTIMEO 使用）
-const ACK_RETRY_LIMIT: usize = 4;
+const ACK_RETRY_LIMIT: usize = 16;
 
 #[cfg(target_os = "linux")]
 const ESRCH: i32 = libc::ESRCH;
@@ -378,6 +377,8 @@ pub struct ProbePath {
     pub ifname: String,
     pub ifindex: u32,
     pub gateway: Option<Ipv4Addr>,
+    /// 可选 IPv6 网关：配置后同步在该 WAN 独立表内写入 `::/0`，供内核调度器 IPv6 fwmark 路由使用。
+    pub gateway6: Option<Ipv6Addr>,
     /// 这张 WAN 的探针目标（需要时会以 /32 放进主表）
     pub targets: Vec<Ipv4Addr>,
     /// 该 WAN 专用的出向表号（呼叫端以 PROBE_TABLE_BASE + slot 产生）
@@ -386,15 +387,6 @@ pub struct ProbePath {
     pub priority: u32,
     /// **需要**在主表补 /32 的目标子集：同一目标可能被多条线共用，只有按 metric 选出的拥有者才会放进来。
     pub main_route_targets: Vec<Ipv4Addr>,
-}
-
-/// 一条每 WAN 上游 DNS 的主表 `/32` 出口绑定路由：让第三方 DNS 软件访问运营商 DNS 时固定走指定健康 WAN。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DnsRoute {
-    pub server: Ipv4Addr,
-    pub ifname: String,
-    pub ifindex: u32,
-    pub gateway: Option<Ipv4Addr>,
 }
 
 /// 一条策略分流规则（已展开）：from/to 为 None 代表不限制；主回圈把 config.policies 展开成此形式。
@@ -412,9 +404,10 @@ pub struct PolicyRule {
     pub destination: Option<(Ipv4Addr, u8)>,
 }
 
-/// 内核态调度模块（`kmod-mwan4-sched`）配套的 `fwmark/fwmask -> table` 规则。
+/// `nftables` 首包打标引擎配套的 `fwmark/fwmask -> table` 规则（支持 IPv4 与 IPv6）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FwmarkRule {
+    pub family: u8,
     pub ifname: String,
     pub table: u32,
     pub priority: u32,
@@ -498,12 +491,13 @@ pub struct RouteManager {
     probe_paths: std::collections::HashMap<String, ProbePath>,
     /// 已下发的隧道 underlay /32：对端位址 -> (ifindex, gateway)；用来差异比对，避免每轮重下。
     underlay_routes: std::collections::HashMap<Ipv4Addr, (u32, Option<Vec<u8>>)>,
-    /// 已下发的上游 DNS /32：DNS 服务器 IP -> (ifindex, gateway)；差异比对与内核缺失自愈用。
-    dns_routes: std::collections::HashMap<Ipv4Addr, (u32, Option<Vec<u8>>)>,
     /// 已下发的策略分流规则（差异比对与清理用）
     policy_rules: Vec<PolicyRule>,
     /// 已下发的内核调度器 fwmark 规则（差异比对与清理用）
     fwmark_rules: Vec<FwmarkRule>,
+    /// 是否已安装 `lookup main suppress_prefixlength 0` 保护规则（IPv4 / IPv6）
+    suppress_main_v4: bool,
+    suppress_main_v6: bool,
     /// 上一次真正下发到核心的 nexthop 集合（含权重）。用来跳过「内容完全一样」的 FIB 重下：
     /// 探针路径每 48 秒的周期刷新、以及单成员时的权重变更，都会走到同一条下发路径，
     /// 实测让核心每分钟重下 5 次完全相同的预设路由（RIB 上是等价替换，纯粹是噪声）。
@@ -515,63 +509,87 @@ pub struct RouteManager {
 }
 
 impl RouteManager {
+    #[cfg(target_os = "linux")]
+    fn open_socket() -> io::Result<libc::c_int> {
+        let sock_fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if sock_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        sa.nl_pid = 0; // 由内核自动分配
+        sa.nl_groups = 0;
+
+        let ret = unsafe {
+            libc::bind(
+                sock_fd,
+                &sa as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(sock_fd) };
+            return Err(err);
+        }
+
+        let enable: libc::c_int = 1;
+        let ret = unsafe {
+            libc::setsockopt(
+                sock_fd,
+                SOL_NETLINK,
+                NETLINK_EXT_ACK,
+                &enable as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            debug!(
+                "[RouteManager] NETLINK_EXT_ACK unavailable: {}",
+                io::Error::last_os_error()
+            );
+        }
+
+        // 避免核心异常时 recv 永久阻塞住整个 daemon
+        if let Err(e) = set_socket_timeouts(
+            sock_fd,
+            Some(std::time::Duration::from_secs(2)),
+            Some(std::time::Duration::from_secs(2)),
+        ) {
+            warn!("[RouteManager] Failed to set socket timeouts: {e}");
+        }
+
+        Ok(sock_fd)
+    }
+
+    /// 当 dump 未收到 `NLMSG_DONE` 就中止或 ACK 超时导致内核残留状态/EBUSY 时，重建 socket 自愈。
+    #[cfg(target_os = "linux")]
+    fn reopen_socket(&mut self) {
+        if self.sock_fd >= 0 {
+            unsafe { libc::close(self.sock_fd) };
+        }
+        self.sock_fd = -1;
+        match Self::open_socket() {
+            Ok(fd) => {
+                self.sock_fd = fd;
+                debug!("[RouteManager] Reopened netlink route socket");
+            }
+            Err(e) => warn!("[RouteManager] Failed to reopen netlink route socket: {e}"),
+        }
+    }
+
     /// 初始化 Netlink Route 套接字
     pub fn new(priority: u32, ecmp_mode: EcmpMode) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            let sock_fd = unsafe {
-                libc::socket(
-                    libc::AF_NETLINK,
-                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                    libc::NETLINK_ROUTE,
-                )
-            };
-            if sock_fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-            sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-            sa.nl_pid = 0; // 由内核自动分配
-            sa.nl_groups = 0;
-
-            let ret = unsafe {
-                libc::bind(
-                    sock_fd,
-                    &sa as *const libc::sockaddr_nl as *const libc::sockaddr,
-                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                )
-            };
-            if ret < 0 {
-                unsafe { libc::close(sock_fd) };
-                return Err(io::Error::last_os_error());
-            }
-
-            let enable: libc::c_int = 1;
-            let ret = unsafe {
-                libc::setsockopt(
-                    sock_fd,
-                    SOL_NETLINK,
-                    NETLINK_EXT_ACK,
-                    &enable as *const libc::c_int as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if ret < 0 {
-                debug!(
-                    "[RouteManager] NETLINK_EXT_ACK unavailable: {}",
-                    io::Error::last_os_error()
-                );
-            }
-
-            // 避免核心异常时 recv 永久阻塞住整个 daemon
-            if let Err(e) = set_socket_timeouts(
-                sock_fd,
-                Some(std::time::Duration::from_secs(2)),
-                Some(std::time::Duration::from_secs(2)),
-            ) {
-                warn!("[RouteManager] Failed to set socket timeouts: {e}");
-            }
+            let sock_fd = Self::open_socket()?;
 
             Ok(Self {
                 sock_fd,
@@ -587,9 +605,10 @@ impl RouteManager {
                 installed_v6: InstalledVariant::None,
                 probe_paths: std::collections::HashMap::new(),
                 underlay_routes: std::collections::HashMap::new(),
-                dns_routes: std::collections::HashMap::new(),
                 policy_rules: Vec::new(),
                 fwmark_rules: Vec::new(),
+                suppress_main_v4: false,
+                suppress_main_v6: false,
                 last_hops_v4: Vec::new(),
                 last_hops_v6: Vec::new(),
                 last_active_v4: Vec::new(),
@@ -612,9 +631,10 @@ impl RouteManager {
                 installed_v6: InstalledVariant::None,
                 probe_paths: std::collections::HashMap::new(),
                 underlay_routes: std::collections::HashMap::new(),
-                dns_routes: std::collections::HashMap::new(),
                 policy_rules: Vec::new(),
                 fwmark_rules: Vec::new(),
+                suppress_main_v4: false,
+                suppress_main_v6: false,
                 last_hops_v4: Vec::new(),
                 last_hops_v6: Vec::new(),
                 last_active_v4: Vec::new(),
@@ -672,6 +692,12 @@ impl RouteManager {
     /// 发送 Netlink 请求并等待内核 ACK 回应（会校验 nlmsg_seq 是否匹配）
     #[cfg(target_os = "linux")]
     fn send_and_wait_ack(&mut self, buf: &[u8]) -> io::Result<()> {
+        if self.sock_fd < 0 {
+            self.reopen_socket();
+            if self.sock_fd < 0 {
+                return Err(io::Error::other("netlink route socket is not available"));
+            }
+        }
         let sent = unsafe {
             libc::send(
                 self.sock_fd,
@@ -681,7 +707,11 @@ impl RouteManager {
             )
         };
         if sent < 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EBUSY) {
+                self.reopen_socket();
+            }
+            return Err(e);
         }
 
         let mut recv_buf = [0u8; 4096];
@@ -700,9 +730,19 @@ impl RouteManager {
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut {
+                    self.reopen_socket();
+                }
                 return Err(io::Error::new(
                     e.kind(),
                     format!("Netlink recv failed: {e}"),
+                ));
+            }
+            if n == 0 {
+                self.reopen_socket();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Netlink socket closed",
                 ));
             }
 
@@ -744,6 +784,7 @@ impl RouteManager {
             return Ok(());
         }
 
+        self.reopen_socket();
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "No matching netlink acknowledgement received",
@@ -1156,6 +1197,106 @@ impl RouteManager {
             }
         }
 
+        if let Err(e) = self.sync_suppress_main_rules() {
+            warn!("[RouteManager] Failed to sync suppress_prefixlength=0 rule: {e}");
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn build_suppress_main_rule_msg(seq: u32, family: u8, msg_type: u16, flags: u16) -> Vec<u8> {
+        let mut buffer: Vec<u8> = Vec::with_capacity(96);
+        buffer.extend_from_slice(&[0u8; NlMsgHdr::LEN]);
+
+        let hdr = FibRuleHdr {
+            family,
+            dst_len: 0,
+            src_len: 0,
+            tos: 0,
+            table: 0,
+            action: FR_ACT_TO_TBL,
+            flags: 0,
+        };
+        buffer.extend_from_slice(&hdr.to_bytes());
+
+        let main_table = u32::from(RT_TABLE_MAIN);
+        let suppress_zero = 0u32;
+        Self::append_attr(&mut buffer, FRA_TABLE, &main_table.to_ne_bytes());
+        Self::append_attr(
+            &mut buffer,
+            FRA_PRIORITY,
+            &SUPPRESS_MAIN_RULE_PRIORITY.to_ne_bytes(),
+        );
+        Self::append_attr(
+            &mut buffer,
+            FRA_SUPPRESS_PREFIXLEN,
+            &suppress_zero.to_ne_bytes(),
+        );
+        Self::append_attr(&mut buffer, FRA_PROTOCOL, &[PROBE_RULE_PROTOCOL]);
+
+        Self::finish_msg(&mut buffer, msg_type, flags, seq);
+        buffer
+    }
+
+    /// 自动维护 `pref 8900 lookup main suppress_prefixlength 0`：
+    /// 只要存在任何策略分流或 fwmark 规则，就确保非默认精确路由（LAN/VLAN/VPN/underlay）优先命中 main 表。
+    fn sync_suppress_main_rules(&mut self) -> io::Result<()> {
+        let need_v4 =
+            !self.policy_rules.is_empty() || self.fwmark_rules.iter().any(|r| r.family == AF_INET);
+        let need_v6 = self.fwmark_rules.iter().any(|r| r.family == AF_INET6);
+
+        let mut first_err: Option<io::Error> = None;
+        for (family, want, installed) in [
+            (AF_INET, need_v4, self.suppress_main_v4),
+            (AF_INET6, need_v6, self.suppress_main_v6),
+        ] {
+            if want == installed {
+                continue;
+            }
+            self.seq += 1;
+            let seq = self.seq;
+            let (msg_type, flags, label) = if want {
+                (
+                    RTM_NEWRULE,
+                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                    format!(
+                        "{} suppress_prefixlength=0 main rule (pref {})",
+                        Self::family_name(family),
+                        SUPPRESS_MAIN_RULE_PRIORITY
+                    ),
+                )
+            } else {
+                (
+                    RTM_DELRULE,
+                    NLM_F_REQUEST | NLM_F_ACK,
+                    format!(
+                        "{} suppress_prefixlength=0 main rule removal",
+                        Self::family_name(family)
+                    ),
+                )
+            };
+            let msg = Self::build_suppress_main_rule_msg(seq, family, msg_type, flags);
+            match self.commit_rule_msg(&msg, &label) {
+                Ok(()) => {
+                    if family == AF_INET {
+                        self.suppress_main_v4 = want;
+                    } else {
+                        self.suppress_main_v6 = want;
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1169,7 +1310,7 @@ impl RouteManager {
             seq,
             rule,
             RTM_NEWRULE,
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         );
         self.commit_rule_msg(
             &msg,
@@ -1225,7 +1366,7 @@ impl RouteManager {
         buffer.extend_from_slice(&[0u8; NlMsgHdr::LEN]);
 
         let hdr = FibRuleHdr {
-            family: AF_INET,
+            family: rule.family,
             dst_len: 0,
             src_len: 0,
             tos: 0,
@@ -1245,7 +1386,7 @@ impl RouteManager {
         buffer
     }
 
-    /// 同步内核调度器配套的 fwmark 路由规则（差异比对，零闪烁）。
+    /// 同步内核调度器配套的 fwmark 路由规则（差异比对，零闪烁，支持 IPv4 与 IPv6）。
     pub fn set_fwmark_rules(&mut self, wanted: &[FwmarkRule]) -> io::Result<()> {
         let mut first_err: Option<io::Error> = None;
 
@@ -1287,6 +1428,13 @@ impl RouteManager {
             }
         }
 
+        if let Err(e) = self.sync_suppress_main_rules() {
+            warn!("[RouteManager] Failed to sync suppress_prefixlength=0 rule: {e}");
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1300,7 +1448,7 @@ impl RouteManager {
             seq,
             rule,
             RTM_NEWRULE,
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
         );
         self.commit_rule_msg(
             &msg,
@@ -1324,20 +1472,25 @@ impl RouteManager {
         )
     }
 
-    /// 清扫 fwmark 规则保留区段内本程式留下的所有规则（启动与退出共用）。
+    /// 清扫 fwmark 规则保留区段内本程式留下的所有规则（IPv4/IPv6 + suppress_main，启动与退出共用）。
     pub fn sweep_fwmark_rules(&mut self) -> io::Result<()> {
         let mut first_err: Option<io::Error> = None;
         let mut removed = 0usize;
-        for slot in 0..FWMARK_SLOT_MAX {
-            match self.delete_own_rule_by_priority(FWMARK_RULE_PRIORITY_BASE + slot) {
-                Ok(true) => removed += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+        for family in [AF_INET, AF_INET6] {
+            for slot in 0..FWMARK_SLOT_MAX {
+                match self
+                    .delete_own_rule_by_priority_family(family, FWMARK_RULE_PRIORITY_BASE + slot)
+                {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }
+            let _ = self.delete_own_rule_by_priority_family(family, SUPPRESS_MAIN_RULE_PRIORITY);
         }
         if removed > 0 {
             info!(
@@ -1345,6 +1498,8 @@ impl RouteManager {
             );
         }
         self.fwmark_rules.clear();
+        self.suppress_main_v4 = false;
+        self.suppress_main_v6 = false;
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1381,10 +1536,27 @@ impl RouteManager {
         let probe_state = self.dump_probe_route_state();
 
         for path in wanted {
-            // 内容有变（含主表 /32 子集）必须先完整拆掉再装，否则主表那条 /32 会留在不该留的时候。
-            if let Some(prev) = self.probe_paths.get(&path.ifname) {
-                if prev != path {
-                    if let Err(e) = self.remove_probe_path(&prev.clone()) {
+            if let Some(prev) = self.probe_paths.get(&path.ifname).cloned() {
+                if prev == *path {
+                    if self.probe_routes_present_in_kernel(path, probe_state.as_ref())
+                        && self.ensure_probe_rule(path).is_ok()
+                    {
+                        continue;
+                    }
+                } else if prev.table == path.table && prev.priority == path.priority {
+                    // 同一条 WAN 的表号与规则优先序未变（常见：另一条 WAN 波动导致 main_route_targets 变化或网关更新）：
+                    // 仅清理不再需要的主表 /32，并在原地原子 REPLACE 独立表路由，绝不先删表内默认路由，
+                    // 避免 fwmark 与策略分流的既有流量出现瞬断黑洞。
+                    for target in &prev.main_route_targets {
+                        if !path.main_route_targets.contains(target) {
+                            self.remove_main_probe_host_route(*target);
+                        }
+                    }
+                    if prev.gateway6.is_some() && path.gateway6.is_none() {
+                        self.remove_probe_v6_default(prev.table);
+                    }
+                } else {
+                    if let Err(e) = self.remove_probe_path(&prev) {
                         warn!(
                             "[RouteManager] Failed to update probe path for {}: {e}",
                             path.ifname
@@ -1395,10 +1567,6 @@ impl RouteManager {
                         continue;
                     }
                     self.probe_paths.remove(&path.ifname);
-                } else if self.probe_routes_present_in_kernel(path, probe_state.as_ref())
-                    && self.ensure_probe_rule(path).is_ok()
-                {
-                    continue;
                 }
             }
             match self.install_probe_path(path) {
@@ -1616,6 +1784,12 @@ impl RouteManager {
         dst: Ipv4Addr,
         oif: Option<u32>,
     ) -> io::Result<Option<RouteLookup>> {
+        if self.sock_fd < 0 {
+            self.reopen_socket();
+            if self.sock_fd < 0 {
+                return Err(io::Error::other("netlink route socket is not available"));
+            }
+        }
         self.seq += 1;
         let seq = self.seq;
         let msg = Self::build_getroute_msg(AF_INET, seq, Some((dst, 32)), oif, false);
@@ -1629,7 +1803,11 @@ impl RouteManager {
             )
         };
         if sent < 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EBUSY) {
+                self.reopen_socket();
+            }
+            return Err(e);
         }
 
         let mut buf = [0u8; 4096];
@@ -1647,7 +1825,17 @@ impl RouteManager {
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut {
+                    self.reopen_socket();
+                }
                 return Err(e);
+            }
+            if n == 0 {
+                self.reopen_socket();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "netlink socket closed during route lookup",
+                ));
             }
             let len = n as usize;
             let hdr = match NlMsgHdr::from_bytes(&buf[..len]) {
@@ -1678,6 +1866,7 @@ impl RouteManager {
             }
             return Ok(None);
         }
+        self.reopen_socket();
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "no route lookup reply",
@@ -1687,6 +1876,12 @@ impl RouteManager {
     /// 发送 route dump 并收集所有 RTM_NEWROUTE；只认 seq 相符的 DONE，NLM_F_DUMP_INTR 时自动重试一次。
     #[cfg(target_os = "linux")]
     fn dump_route_messages(&mut self, family: u8) -> io::Result<Vec<Vec<u8>>> {
+        if self.sock_fd < 0 {
+            self.reopen_socket();
+            if self.sock_fd < 0 {
+                return Err(io::Error::other("netlink route socket is not available"));
+            }
+        }
         let mut result: Vec<Vec<u8>> = Vec::new();
         for attempt in 0..2 {
             self.seq += 1;
@@ -1701,7 +1896,11 @@ impl RouteManager {
                 )
             };
             if sent < 0 {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EBUSY) {
+                    self.reopen_socket();
+                }
+                return Err(e);
             }
             if sent as usize != msg.len() {
                 return Err(io::Error::other("short netlink send for route dump"));
@@ -1723,7 +1922,16 @@ impl RouteManager {
                     if e.kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
+                    // dump 未收到 NLMSG_DONE 就中断：重建 socket 丢弃内核残留 dump 上下文，避免后续永久 EBUSY。
+                    self.reopen_socket();
                     return Err(e);
+                }
+                if n == 0 {
+                    self.reopen_socket();
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "netlink socket closed during route dump",
+                    ));
                 }
                 let len = n as usize;
                 let mut offset = 0usize;
@@ -1763,6 +1971,134 @@ impl RouteManager {
             }
         }
         Ok(result)
+    }
+
+    /// 转储内核 nexthop objects 中的 `(NHA_OIF -> NHA_GATEWAY)`（用于重启后从 resilient nexthop 恢复自动探测网关）。
+    #[cfg(target_os = "linux")]
+    fn dump_nexthop_gateways(
+        &mut self,
+        family: u8,
+    ) -> io::Result<std::collections::HashMap<u32, Ipv4Addr>> {
+        if self.sock_fd < 0 {
+            self.reopen_socket();
+            if self.sock_fd < 0 {
+                return Err(io::Error::other("netlink route socket is not available"));
+            }
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        let mut req = Vec::with_capacity(NlMsgHdr::LEN + NhMsg::LEN);
+        req.extend_from_slice(&[0u8; NlMsgHdr::LEN]);
+        req.extend_from_slice(
+            &NhMsg {
+                nh_family: family,
+                nh_scope: 0,
+                nh_protocol: 0,
+                nh_resvd: 0,
+                nh_flags: 0,
+            }
+            .to_bytes(),
+        );
+        Self::finish_msg(&mut req, RTM_GETNEXTHOP, NLM_F_REQUEST | NLM_F_DUMP, seq);
+
+        let sent = unsafe {
+            libc::send(
+                self.sock_fd,
+                req.as_ptr() as *const libc::c_void,
+                req.len(),
+                0,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut out = std::collections::HashMap::new();
+        let mut buf = [0u8; 8192];
+        'outer: loop {
+            let n = unsafe {
+                libc::recv(
+                    self.sock_fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.reopen_socket();
+                return Err(e);
+            }
+            if n == 0 {
+                self.reopen_socket();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "netlink socket closed during nexthop dump",
+                ));
+            }
+            let len = n as usize;
+            let mut offset = 0usize;
+            while offset + NlMsgHdr::LEN <= len {
+                let Some(hdr) = NlMsgHdr::from_bytes(&buf[offset..len]) else {
+                    break;
+                };
+                let msg_len = hdr.nlmsg_len as usize;
+                if msg_len < NlMsgHdr::LEN || offset + msg_len > len {
+                    break;
+                }
+                if hdr.nlmsg_type == libc::NLMSG_DONE as u16 && hdr.nlmsg_seq == seq {
+                    break 'outer;
+                }
+                if hdr.nlmsg_type == libc::NLMSG_ERROR as u16 && hdr.nlmsg_seq == seq {
+                    let code = read_i32(&buf[offset..offset + msg_len], NlMsgHdr::LEN);
+                    return Err(match code {
+                        Some(c) if c < 0 => io::Error::from_raw_os_error(c.saturating_neg()),
+                        _ => io::Error::other("nexthop dump rejected by kernel"),
+                    });
+                }
+                if hdr.nlmsg_type == RTM_NEWNEXTHOP
+                    && hdr.nlmsg_seq == seq
+                    && msg_len >= NlMsgHdr::LEN + NhMsg::LEN
+                {
+                    let nh_fam = buf[offset + NlMsgHdr::LEN];
+                    if nh_fam == AF_INET {
+                        let mut oif = None;
+                        let mut gw = None;
+                        let mut off = offset + NlMsgHdr::LEN + NhMsg::LEN;
+                        let msg_end = offset + msg_len;
+                        while off + RtAttr::LEN <= msg_end {
+                            let alen = read_u16(&buf, off).unwrap_or(0) as usize;
+                            let atype = read_u16(&buf, off + 2).unwrap_or(0) & 0x3fff;
+                            if alen < RtAttr::LEN || off + alen > msg_end {
+                                break;
+                            }
+                            let data = &buf[off + RtAttr::LEN..off + alen];
+                            match atype {
+                                NHA_OIF => oif = read_u32(data, 0),
+                                NHA_GATEWAY if data.len() == 4 => {
+                                    let ip = Ipv4Addr::new(data[0], data[1], data[2], data[3]);
+                                    if !ip.is_unspecified() {
+                                        gw = Some(ip);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            off += rta_align(alen);
+                        }
+                        if let (Some(idx), Some(ip)) = (oif, gw) {
+                            if idx > 0 {
+                                out.entry(idx).or_insert(ip);
+                            }
+                        }
+                    }
+                }
+                offset += crate::netlink::util::nlmsg_align(msg_len);
+            }
+        }
+        Ok(out)
     }
 
     /// 转储主表中 metric == metric 的所有路由 → (表号, 目的位址, 前缀长度)；只认 32 位元前缀。
@@ -1843,13 +2179,17 @@ impl RouteManager {
         Ok(Vec::new())
     }
 
-    /// 转储主表中「非 mwan4 下发」的 IPv4 默认路由网关（ifindex -> gateway）。
-    /// 用于 gateway 留空的 DHCP/以太网 WAN 自动探测网关，避免退化成无网关直连路由在广播网段断流。
+    /// 转储内核中的 IPv4 默认路由网关（ifindex -> gateway）。
+    /// 优先采纳主表中「非 mwan4 下发」的外部默认路由（如 netifd/DHCP）；
+    /// 若因 mwan4 重启覆盖了 metric 0 的外部路由而缺失，则回退参考 mwan4 遗留路由与 resilient nexthop 对象，
+    /// 避免重启后以太网 DHCP WAN 丢失网关退化成无网关直连路由而断网。
     #[cfg(target_os = "linux")]
     pub fn dump_external_gateways(
         &mut self,
     ) -> io::Result<std::collections::HashMap<u32, Ipv4Addr>> {
-        let mut out: std::collections::HashMap<u32, (u32, Ipv4Addr)> =
+        let mut ext_out: std::collections::HashMap<u32, (u32, Ipv4Addr)> =
+            std::collections::HashMap::new();
+        let mut fallback_out: std::collections::HashMap<u32, (u32, Ipv4Addr)> =
             std::collections::HashMap::new();
         for body in self.dump_route_messages(AF_INET)? {
             if body.len() < NlMsgHdr::LEN + RtMsg::LEN {
@@ -1857,7 +2197,7 @@ impl RouteManager {
             }
             let dst_len = body[NlMsgHdr::LEN + 1];
             let proto = body[NlMsgHdr::LEN + 5];
-            if dst_len != 0 || proto == RTPROT_MWAN4 {
+            if dst_len != 0 {
                 continue;
             }
             let msg_len = body.len();
@@ -1912,12 +2252,17 @@ impl RouteManager {
                 }
                 off += rta_align(rta_len);
             }
-            if table != u32::from(RT_TABLE_MAIN) {
+            let target_map = if table == u32::from(RT_TABLE_MAIN) && proto != RTPROT_MWAN4 {
+                &mut ext_out
+            } else if table == u32::from(RT_TABLE_MAIN) || table >= PROBE_TABLE_BASE {
+                &mut fallback_out
+            } else {
                 continue;
-            }
+            };
             if let (Some(idx), Some(gw)) = (oif, gateway) {
                 if idx > 0 && !gw.is_unspecified() {
-                    out.entry(idx)
+                    target_map
+                        .entry(idx)
                         .and_modify(|cur| {
                             if priority < cur.0 {
                                 *cur = (priority, gw);
@@ -1927,7 +2272,8 @@ impl RouteManager {
                 }
             }
             for (idx, gw) in multipath {
-                out.entry(idx)
+                target_map
+                    .entry(idx)
                     .and_modify(|cur| {
                         if priority < cur.0 {
                             *cur = (priority, gw);
@@ -1936,7 +2282,17 @@ impl RouteManager {
                     .or_insert((priority, gw));
             }
         }
-        Ok(out.into_iter().map(|(k, (_, gw))| (k, gw)).collect())
+        let mut merged: std::collections::HashMap<u32, Ipv4Addr> =
+            ext_out.into_iter().map(|(k, (_, gw))| (k, gw)).collect();
+        for (k, (_, gw)) in fallback_out {
+            merged.entry(k).or_insert(gw);
+        }
+        if let Ok(nh_gws) = self.dump_nexthop_gateways(AF_INET) {
+            for (k, gw) in nh_gws {
+                merged.entry(k).or_insert(gw);
+            }
+        }
+        Ok(merged)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2081,17 +2437,19 @@ impl RouteManager {
         Ok(removed)
     }
 
-    /// 清扫保留区段内残留的探针规则（只删带 PROBE_RULE_PROTOCOL 标记的，不动第三方）。
+    /// 清扫保留区段内残留的探针规则（同时清扫旧版 10000 段残留，只删带 PROBE_RULE_PROTOCOL 标记的，不动第三方）。
     pub fn sweep_probe_paths(&mut self) -> io::Result<()> {
         let mut first_err: Option<io::Error> = None;
         let mut removed = 0usize;
-        for slot in 0..PROBE_SLOT_MAX {
-            match self.delete_own_rule_by_priority(PROBE_RULE_PRIORITY_BASE + slot) {
-                Ok(true) => removed += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+        for base in [PROBE_RULE_PRIORITY_BASE, LEGACY_PROBE_RULE_PRIORITY_BASE] {
+            for slot in 0..PROBE_SLOT_MAX {
+                match self.delete_own_rule_by_priority(base + slot) {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }
@@ -2105,14 +2463,22 @@ impl RouteManager {
         }
     }
 
-    /// 只靠「优先序 + 来源标记」删自己的规则（不需知道 oif／表号）；回传是否真的删掉一条。
+    /// 只靠「优先序 + 来源标记」删自己的规则（IPv4）；回传是否真的删掉一条。
     fn delete_own_rule_by_priority(&mut self, priority: u32) -> io::Result<bool> {
+        self.delete_own_rule_by_priority_family(AF_INET, priority)
+    }
+
+    fn delete_own_rule_by_priority_family(
+        &mut self,
+        family: u8,
+        priority: u32,
+    ) -> io::Result<bool> {
         self.seq += 1;
         let seq = self.seq;
         let mut buffer: Vec<u8> = Vec::with_capacity(64);
         buffer.extend_from_slice(&[0u8; NlMsgHdr::LEN]);
         let hdr = FibRuleHdr {
-            family: AF_INET,
+            family,
             dst_len: 0,
             src_len: 0,
             tos: 0,
@@ -2202,6 +2568,37 @@ impl RouteManager {
             &format!("probe default route in table {}", path.table),
         )?;
 
+        if let Some(gw6) = path.gateway6 {
+            let hop6 = RouteNexthop {
+                ifindex: path.ifindex,
+                gateway: (!gw6.is_unspecified()).then(|| gw6.octets().to_vec()),
+                weight: 1,
+            };
+            self.seq += 1;
+            let seq = self.seq;
+            let route6 = Self::build_route_msg_ex(
+                0,
+                AF_INET6,
+                RouteTarget {
+                    table: Some(path.table),
+                    dst: None,
+                },
+                std::slice::from_ref(&hop6),
+                RTM_NEWROUTE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                seq,
+            );
+            if let Err(e) = self.commit_probe_route(
+                &route6,
+                &format!("IPv6 default route in table {}", path.table),
+            ) {
+                debug!(
+                    "[RouteManager] IPv6 table {} route for {} not ready yet: {e}",
+                    path.table, path.ifname
+                );
+            }
+        }
+
         if !path.main_route_targets.is_empty() {
             let hop = RouteNexthop {
                 ifindex: path.ifindex,
@@ -2234,29 +2631,51 @@ impl RouteManager {
         Ok(())
     }
 
+    fn remove_main_probe_host_route(&mut self, target: Ipv4Addr) {
+        self.seq += 1;
+        let seq = self.seq;
+        let octets = target.octets();
+        let msg = Self::build_route_msg_ex(
+            PROBE_MAIN_ROUTE_METRIC,
+            AF_INET,
+            RouteTarget {
+                table: None,
+                dst: Some((&octets, 32)),
+            },
+            &[],
+            RTM_DELROUTE,
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+        );
+        let _ = self.commit_probe_route(&msg, &format!("probe host route removal {target}/32"));
+    }
+
+    fn remove_probe_v6_default(&mut self, table: u32) {
+        self.seq += 1;
+        let seq = self.seq;
+        let route6 = Self::build_route_msg_ex(
+            0,
+            AF_INET6,
+            RouteTarget {
+                table: Some(table),
+                dst: None,
+            },
+            &[],
+            RTM_DELROUTE,
+            NLM_F_REQUEST | NLM_F_ACK,
+            seq,
+        );
+        let _ = self.commit_probe_route(
+            &route6,
+            &format!("IPv6 default route removal (table {table})"),
+        );
+    }
+
     /// 拆除单一探针路径（顺序与安装相反）
     fn remove_probe_path(&mut self, path: &ProbePath) -> io::Result<()> {
         // 主表探针目标 /32；删除不带 nexthop，只按 (table, dst, metric) 命中（否则闸道变过就删不掉）。
-        if !path.main_route_targets.is_empty() {
-            for target in &path.main_route_targets {
-                self.seq += 1;
-                let seq = self.seq;
-                let octets = target.octets();
-                let msg = Self::build_route_msg_ex(
-                    PROBE_MAIN_ROUTE_METRIC,
-                    AF_INET,
-                    RouteTarget {
-                        table: None,
-                        dst: Some((&octets, 32)),
-                    },
-                    &[],
-                    RTM_DELROUTE,
-                    NLM_F_REQUEST | NLM_F_ACK,
-                    seq,
-                );
-                let _ =
-                    self.commit_probe_route(&msg, &format!("probe host route removal {target}/32"));
-            }
+        for target in &path.main_route_targets {
+            self.remove_main_probe_host_route(*target);
         }
 
         self.seq += 1;
@@ -2277,6 +2696,27 @@ impl RouteManager {
             &route,
             &format!("probe default route removal (table {})", path.table),
         );
+
+        if path.gateway6.is_some() {
+            self.seq += 1;
+            let seq = self.seq;
+            let route6 = Self::build_route_msg_ex(
+                0,
+                AF_INET6,
+                RouteTarget {
+                    table: Some(path.table),
+                    dst: None,
+                },
+                &[],
+                RTM_DELROUTE,
+                NLM_F_REQUEST | NLM_F_ACK,
+                seq,
+            );
+            let _ = self.commit_probe_route(
+                &route6,
+                &format!("IPv6 default route removal (table {})", path.table),
+            );
+        }
 
         self.seq += 1;
         let seq = self.seq;
@@ -2620,138 +3060,6 @@ impl RouteManager {
         self.sync_underlay_routes(&[])
     }
 
-    /// 同步上游 DNS `/32` 出口绑定路由：不占本地 53 端口、不碰第三方 DNS 配置，仅在 FIB 层将各运营商 DNS 钉到对应健康 WAN。
-    pub fn sync_dns_routes(&mut self, wanted_routes: &[DnsRoute]) -> io::Result<()> {
-        let wanted: Vec<(Ipv4Addr, u32, Option<Vec<u8>>)> = wanted_routes
-            .iter()
-            .map(|r| {
-                (
-                    r.server,
-                    r.ifindex,
-                    r.gateway
-                        .filter(|g| !g.is_unspecified())
-                        .map(|g| g.octets().to_vec()),
-                )
-            })
-            .collect();
-
-        // 查询内核现存的 DNS /32 路由，防止被外部 flush 或链路重置后缓存失步。
-        let kernel_present: Option<std::collections::HashSet<Ipv4Addr>> =
-            match self.dump_host_routes_with_metric(DNS_ROUTE_METRIC) {
-                Ok(rows) => Some(
-                    rows.into_iter()
-                        .filter(|(table, _, _)| *table == u32::from(RT_TABLE_MAIN))
-                        .map(|(_, addr, _)| addr)
-                        .collect(),
-                ),
-                Err(e) => {
-                    debug!(
-                        "[RouteManager] Could not dump DNS host routes ({e}); \
-                         falling back to in-memory cache"
-                    );
-                    None
-                }
-            };
-
-        let mut first_err: Option<io::Error> = None;
-
-        let stale: Vec<Ipv4Addr> = self
-            .dns_routes
-            .keys()
-            .filter(|addr| !wanted.iter().any(|(t, _, _)| t == *addr))
-            .cloned()
-            .collect();
-        for addr in stale {
-            if kernel_present
-                .as_ref()
-                .is_some_and(|present| !present.contains(&addr))
-            {
-                debug!("[RouteManager] DNS host route {addr}/32 already gone from kernel");
-                self.dns_routes.remove(&addr);
-                continue;
-            }
-            if let Err(e) = self.delete_dns_route(addr) {
-                warn!("[RouteManager] Failed to remove DNS host route {addr}/32: {e}");
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-                continue;
-            }
-            self.dns_routes.remove(&addr);
-        }
-
-        for (addr, ifindex, gateway) in
-            Self::plan_underlay_repairs(&wanted, &self.dns_routes, kernel_present.as_ref())
-        {
-            match self.install_dns_route(addr, ifindex, gateway.clone()) {
-                Ok(()) => {
-                    self.dns_routes.insert(addr, (ifindex, gateway));
-                }
-                Err(e) => {
-                    warn!(
-                        "[RouteManager] Failed to install DNS host route {addr}/32 (oif {ifindex}): {e}"
-                    );
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-
-    fn install_dns_route(
-        &mut self,
-        server: Ipv4Addr,
-        ifindex: u32,
-        gateway: Option<Vec<u8>>,
-    ) -> io::Result<()> {
-        let hop = RouteNexthop {
-            ifindex,
-            gateway,
-            weight: 1,
-        };
-        self.seq += 1;
-        let seq = self.seq;
-        let octets = server.octets();
-        let msg = Self::build_route_msg_ex(
-            DNS_ROUTE_METRIC,
-            AF_INET,
-            RouteTarget {
-                table: None,
-                dst: Some((&octets, 32)),
-            },
-            std::slice::from_ref(&hop),
-            RTM_NEWROUTE,
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-            seq,
-        );
-        self.commit_msg(&msg, &format!("DNS route {server}/32 (oif {ifindex})"))
-    }
-
-    fn delete_dns_route(&mut self, server: Ipv4Addr) -> io::Result<()> {
-        self.seq += 1;
-        let seq = self.seq;
-        let octets = server.octets();
-        let msg = Self::build_route_msg_ex(
-            DNS_ROUTE_METRIC,
-            AF_INET,
-            RouteTarget {
-                table: None,
-                dst: Some((&octets, 32)),
-            },
-            &[],
-            RTM_DELROUTE,
-            NLM_F_REQUEST | NLM_F_ACK,
-            seq,
-        );
-        self.commit_msg(&msg, &format!("DNS route {server}/32 removal"))
-    }
-
     /// 更新 IPv4 预设路由（方式由 ecmp_mode 决定）；空阵列 = 所有 WAN 断线，主动删除预设路由。
     pub fn apply_default_routes(&mut self, active_wans: &[ActiveWanRoute]) -> io::Result<()> {
         Self::warn_out_of_range_weights(active_wans.iter().map(|w| (&w.ifname, w.weight)));
@@ -2976,6 +3284,7 @@ impl RouteManager {
             }
             let msg_len = body.len();
             let dst_len = body[NlMsgHdr::LEN + 1];
+            let proto = body[NlMsgHdr::LEN + 5];
             let mut priority = None;
             let mut table = u32::from(body[NlMsgHdr::LEN + 4]);
             let flags = read_u32(&body, NlMsgHdr::LEN + 8).unwrap_or(0);
@@ -2997,6 +3306,7 @@ impl RouteManager {
             if dst_len == 0
                 && table == u32::from(RT_TABLE_MAIN)
                 && priority.unwrap_or(0) == self.priority
+                && proto == RTPROT_MWAN4
             {
                 found = Some(flags & RTNH_F_LINKDOWN != 0);
             }
@@ -3264,13 +3574,8 @@ impl RouteManager {
             ));
         }
 
-        // 标准路由与 nh_id 路由 key 不同，切换时必须先删旧的，否则核心会保留两条 default route。
-        if self.installed_variant(family) == InstalledVariant::Standard {
-            self.delete_standard_route(family)?;
-            self.set_installed_variant(family, InstalledVariant::None);
-        }
-
-        // 确保成员 nexthop object 存在；ID 沿用既有配置，核心才会认为成员没变而保留它负责的 bucket。
+        // 先建立成员 nexthop object 与 resilient group，确认内核支持且全部就绪后再删旧标准路由，
+        // 避免在 ensure_nexthop/ensure_nexthop_group 失败时留下无默认路由的黑洞空窗。
         let mut members: Vec<(u32, u32)> = Vec::with_capacity(hops.len());
         for hop in hops {
             let id = self.alloc_nh_id(family, hop.ifindex, hop.gateway.as_ref());
@@ -3278,10 +3583,16 @@ impl RouteManager {
             members.push((id, hop.weight));
         }
 
-        // bucket 数固定用上限（2 的幂、涵盖任何合法成员数）。
-        // 不按成员数取最小 2 的幂：核心 REPLACE 时不允许改变 bucket 数（回 EINVAL），跨边界会当轮失效。
+        // bucket 数固定用 240（2/3/4/5/6/8/10/12 的公倍数，覆盖常见成员数且单/双数零偏斜）。
+        // 不按成员数动态变更：核心 REPLACE 时不允许改变 bucket 数（回 EINVAL），跨边界会当轮失效。
         let buckets = RES_BUCKETS_MAX as u16;
         self.ensure_nexthop_group(group_id, &members, buckets)?;
+
+        // 标准路由与 nh_id 路由 key 不同，切换时先删旧的，否则核心会保留两条 default route。
+        if self.installed_variant(family) == InstalledVariant::Standard {
+            self.delete_standard_route(family)?;
+            self.set_installed_variant(family, InstalledVariant::None);
+        }
 
         // 已用同一 resilient group 安装且内核里 mwan4 的默认路由仍在时，仅更新 group 成员/权重即可；
         // 避免无谓重下 RTM_NEWROUTE(REPLACE) 抬高 rt_genid 并失效 nf_flow_table / Flow Offload。
@@ -3442,15 +3753,9 @@ impl RouteManager {
         let mut result = self.remove_installed_default_route(AF_INET);
         result = result.and(self.remove_installed_default_route(AF_INET6));
 
-        // underlay /32 与 DNS /32 也要拆：它们指向的闸道可能已失效，留着会让封装或 DNS 封包被黑洞到旧出口。
+        // underlay /32 也要拆：它指向的闸道可能已失效，留着会让封装封包被黑洞到旧出口。
         if let Err(e) = self.sync_underlay_routes(&[]) {
             warn!("[RouteManager] Failed to remove underlay routes on shutdown: {e}");
-            if result.is_ok() {
-                result = Err(e);
-            }
-        }
-        if let Err(e) = self.sync_dns_routes(&[]) {
-            warn!("[RouteManager] Failed to remove DNS routes on shutdown: {e}");
             if result.is_ok() {
                 result = Err(e);
             }
@@ -3522,8 +3827,10 @@ impl RouteManager {
 #[cfg(target_os = "linux")]
 impl Drop for RouteManager {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.sock_fd);
+        if self.sock_fd >= 0 {
+            unsafe {
+                libc::close(self.sock_fd);
+            }
         }
     }
 }
@@ -4239,14 +4546,6 @@ mod tests {
             startup.contains(&UNDERLAY_ROUTE_METRIC),
             "启动前必须连残留的 underlay /32 一起清（出口可能已经失效）"
         );
-        assert!(
-            startup.contains(&DNS_ROUTE_METRIC),
-            "启动前必须连残留的 DNS /32 一起清（出口可能已经失效）"
-        );
-        assert!(
-            !runtime.contains(&DNS_ROUTE_METRIC),
-            "执行期清扫不得误删上游 DNS /32 路由"
-        );
     }
 
     /// FIX-1 回归钉：核心说「这条 /32 不在」时必须重下（自愈），即使快取记著「已装、出口没变」。
@@ -4437,9 +4736,35 @@ mod tests {
     #[test]
     #[allow(clippy::assertions_on_constants)]
     fn test_policy_rule_constants_do_not_collide() {
-        assert!(POLICY_RULE_PRIORITY_BASE + POLICY_SLOT_MAX <= PROBE_RULE_PRIORITY_BASE);
-        assert!(POLICY_RULE_PRIORITY_BASE > 0);
-        assert!(POLICY_RULE_PRIORITY_BASE + POLICY_SLOT_MAX < PROBE_MAIN_ROUTE_METRIC);
+        assert!(PROBE_RULE_PRIORITY_BASE > 0);
+        assert!(PROBE_RULE_PRIORITY_BASE + PROBE_SLOT_MAX <= SUPPRESS_MAIN_RULE_PRIORITY);
+        assert!(SUPPRESS_MAIN_RULE_PRIORITY < POLICY_RULE_PRIORITY_BASE);
+        assert!(POLICY_RULE_PRIORITY_BASE + POLICY_SLOT_MAX <= FWMARK_RULE_PRIORITY_BASE);
+        assert!(FWMARK_RULE_PRIORITY_BASE + FWMARK_SLOT_MAX < PROBE_MAIN_ROUTE_METRIC);
+    }
+
+    #[test]
+    fn test_suppress_main_rule_msg_layout() {
+        let msg = RouteManager::build_suppress_main_rule_msg(
+            11,
+            AF_INET,
+            RTM_NEWRULE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        );
+        let attrs = parse_attrs(&msg);
+        assert_eq!(
+            attr_types(&attrs),
+            vec![
+                FRA_TABLE,
+                FRA_PRIORITY,
+                FRA_SUPPRESS_PREFIXLEN,
+                FRA_PROTOCOL
+            ]
+        );
+        assert_eq!(read_u32(&attrs[0].1, 0), Some(u32::from(RT_TABLE_MAIN)));
+        assert_eq!(read_u32(&attrs[1].1, 0), Some(SUPPRESS_MAIN_RULE_PRIORITY));
+        assert_eq!(read_u32(&attrs[2].1, 0), Some(0));
+        assert_eq!(attrs[3].1, vec![PROBE_RULE_PROTOCOL]);
     }
 
     #[test]
@@ -4448,6 +4773,7 @@ mod tests {
             ifname: "wan1".into(),
             ifindex: 7,
             gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            gateway6: None,
             targets: vec![Ipv4Addr::new(1, 1, 1, 1)],
             table: PROBE_TABLE_BASE + 5,
             priority: PROBE_RULE_PRIORITY_BASE + 5,
@@ -4456,7 +4782,7 @@ mod tests {
         assert_ne!(path.table, PROBE_TABLE_BASE);
         assert_ne!(path.priority, PROBE_RULE_PRIORITY_BASE);
         assert_eq!(path.table, 10_005);
-        assert_eq!(path.priority, 10_005);
+        assert_eq!(path.priority, 8_805);
         assert_ne!(PROBE_MAIN_ROUTE_METRIC, 0);
         assert_ne!(PROBE_MAIN_ROUTE_METRIC, 10_005);
     }

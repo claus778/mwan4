@@ -47,10 +47,10 @@ PUB_KEY_NAME = "mwan4.rsa.pub"
 PKG_NAME = "mwan4"
 LUCI_PKG_NAME = "luci-app-mwan4"
 LUCI_I18N_PKG_NAME = "luci-i18n-mwan4-zh-cn"
-PKG_VERSION = "1.0.4"
+PKG_VERSION = "1.0.5"
 # 注意：apk 对「同版本替换（1.0.0-r1 -> 1.0.0-r1）」**不会执行 post-install 钩子**，
 # 只有真正的版本升级才会跑（实机验证）。所以只要二进位/脚本有变，就必须递增 release。
-APK_RELEASE = "r6"
+APK_RELEASE = "r9"
 
 # 新生成金钥的位元数 / 可接受的最小位元数
 KEY_SIZE = 2048
@@ -103,6 +103,12 @@ ARCH_TABLE: list[Arch] = [
         key="aarch64_cortex-a53",
         rust_target="aarch64-unknown-linux-musl",
         apk_arch="aarch64_cortex-a53",
+        libc_dep="libc",
+    ),
+    Arch(
+        key="aarch64_cortex-a73_neon-vfpv4",
+        rust_target="aarch64-unknown-linux-musl",
+        apk_arch="aarch64_cortex-a73_neon-vfpv4",
         libc_dep="libc",
     ),
     Arch(
@@ -385,6 +391,86 @@ def create_exact_apk_package(
     log(f"[+] Created APK: {output_path} ({os.path.getsize(output_path)} bytes, arch={arch})")
 
 
+def create_ipk_package(
+    output_path: str,
+    pkgname: str,
+    pkgver: str,
+    arch: str,
+    desc: str,
+    data_entries: list[dict],
+    postinst: str | None = None,
+    prerm: str | None = None,
+    depends: list[str] | None = None,
+    conffiles: list[str] | None = None,
+) -> None:
+    """生成 OpenWrt 24 (opkg) 标准 IPK 包（gzip 压缩的 tar，含 debian-binary/control.tar.gz/data.tar.gz）。"""
+    data_tar = bytearray()
+    installed_size = 0
+    for entry in data_entries:
+        name = entry["name"]
+        data = entry.get("data", b"")
+        mode = entry.get("mode", 0o644)
+        is_dir = entry.get("is_dir", False)
+        if is_dir:
+            data_tar.extend(make_ustar_header("./" + name.rstrip("/") + "/", 0, 0o755, b"5"))
+        else:
+            installed_size += len(data)
+            data_tar.extend(make_ustar_header("./" + name.lstrip("./"), len(data), mode, b"0"))
+            data_tar.extend(pad512(data))
+    data_tar.extend(b"\0" * 1024)
+    data_gz_bytes = compress_gz(bytes(data_tar))
+
+    # opkg control 字段顺序：Depends 须在 Description 之前
+    control_lines = [
+        f"Package: {pkgname}",
+        f"Version: {pkgver}",
+        f"Architecture: {arch}",
+        f"Maintainer: {PACKAGER}",
+        "Section: net",
+        "Priority: optional",
+        f"License: {LICENSE}",
+        f"Installed-Size: {installed_size}",
+    ]
+    if depends:
+        control_lines.append("Depends: " + ", ".join(depends))
+    control_lines.append(f"Description: {desc}")
+    control_content = ("\n".join(control_lines) + "\n").encode("utf-8")
+
+    control_tar = bytearray()
+    control_tar.extend(make_ustar_header("./control", len(control_content), 0o644, b"0"))
+    control_tar.extend(pad512(control_content))
+
+    if postinst:
+        pi_bytes = postinst.replace("\r\n", "\n").encode("utf-8")
+        control_tar.extend(make_ustar_header("./postinst", len(pi_bytes), 0o755, b"0"))
+        control_tar.extend(pad512(pi_bytes))
+    if prerm:
+        pr_bytes = prerm.replace("\r\n", "\n").encode("utf-8")
+        control_tar.extend(make_ustar_header("./prerm", len(pr_bytes), 0o755, b"0"))
+        control_tar.extend(pad512(pr_bytes))
+    if conffiles:
+        cf_bytes = ("\n".join(conffiles) + "\n").encode("utf-8")
+        control_tar.extend(make_ustar_header("./conffiles", len(cf_bytes), 0o644, b"0"))
+        control_tar.extend(pad512(cf_bytes))
+    control_tar.extend(b"\0" * 1024)
+    control_gz_bytes = compress_gz(bytes(control_tar))
+
+    deb_bin = b"2.0\n"
+    ipk_tar = bytearray()
+    ipk_tar.extend(make_ustar_header("./debian-binary", len(deb_bin), 0o644, b"0"))
+    ipk_tar.extend(pad512(deb_bin))
+    ipk_tar.extend(make_ustar_header("./control.tar.gz", len(control_gz_bytes), 0o644, b"0"))
+    ipk_tar.extend(pad512(control_gz_bytes))
+    ipk_tar.extend(make_ustar_header("./data.tar.gz", len(data_gz_bytes), 0o644, b"0"))
+    ipk_tar.extend(pad512(data_gz_bytes))
+    ipk_tar.extend(b"\0" * 1024)
+    ipk_gz = compress_gz(bytes(ipk_tar))
+
+    with open(output_path, "wb") as f:
+        f.write(ipk_gz)
+    log(f"[+] Created IPK: {output_path} ({os.path.getsize(output_path)} bytes, arch={arch})")
+
+
 def make_tar(entries: list[dict]) -> bytes:
     tar = bytearray()
     for entry in entries:
@@ -406,6 +492,7 @@ def make_tar(entries: list[dict]) -> bytes:
 # ---------------------------------------------------------------------------
 
 POST_INSTALL_TEMPLATE = """#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
 # 先验证原生 UCI 设定档，设定错误时留下明确日志，而不是等 daemon 退出触发 procd 重启回圈
 if [ -x /usr/bin/mwan4 ] && [ -f /etc/config/mwan4 ]; then
     /usr/bin/mwan4 --check-config /etc/config/mwan4 >/dev/null 2>&1 || \\
@@ -417,28 +504,45 @@ exit 0
 """
 
 PRE_DEINSTALL_TEMPLATE = """#!/bin/sh
-# 卸载前优雅停止并禁用服务，确保守护进程释放探针规则、策略规则、underlay/DNS 主机路由与 PID 锁
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+# 卸载前优雅停止、禁用服务并清理 nftables 表与 ip rule（保留主表默认路由不断网）
 if [ -x /etc/init.d/mwan4 ]; then
     /etc/init.d/mwan4 stop 2>/dev/null || true
     /etc/init.d/mwan4 disable 2>/dev/null || true
+fi
+if [ -x /usr/bin/mwan4 ]; then
+    /usr/bin/mwan4 --cleanup 2>/dev/null || true
+fi
+exit 0
+"""
+
+IPK_PRERM_TEMPLATE = """#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+# 升级场景（$1=upgrade）保留数据面规则实现 0 断流升级；仅在真正卸载时彻底清理规则
+if [ "$1" = "upgrade" ]; then
+    exit 0
+fi
+if [ -x /etc/init.d/mwan4 ]; then
+    /etc/init.d/mwan4 stop 2>/dev/null || true
+    /etc/init.d/mwan4 disable 2>/dev/null || true
+fi
+if [ -x /usr/bin/mwan4 ]; then
+    /usr/bin/mwan4 --cleanup 2>/dev/null || true
 fi
 exit 0
 """
 
 LUCI_POST_INSTALL = """#!/bin/sh
-# This package is English-only. Older luci-app-mwan4 builds shipped the
-# Chinese .lmo themselves; remove those legacy files unless the dedicated
-# translation package is installed.
-if ! apk info -e luci-i18n-mwan4-zh-cn >/dev/null 2>&1; then
-    rm -f /usr/lib/lua/luci/i18n/mwan4.zh-cn.lmo
-    rm -f /usr/lib/lua/luci/i18n/mwan4.zh_Hans.lmo
-fi
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache 2>/dev/null || true
 /etc/init.d/rpcd restart
 /etc/init.d/uhttpd restart 2>/dev/null || true
 exit 0
 """
 
 I18N_POST_INSTALL = """#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache 2>/dev/null || true
 /etc/init.d/rpcd restart
 /etc/init.d/uhttpd restart 2>/dev/null || true
 exit 0
@@ -706,35 +810,46 @@ def main() -> int:
         help="list supported architectures and whether their binary is present, then exit",
     )
     parser.add_argument(
+        "--format",
+        choices=["all", "ipk", "apk"],
+        default="all",
+        help="package format to build: ipk (OpenWrt 24 opkg), apk (OpenWrt 25+), or all (default)",
+    )
+    parser.add_argument(
         "--key-out",
         metavar="PATH",
         help=f"where to write the public key (default: <dist>/packages/{PUB_KEY_NAME})",
     )
     args = parser.parse_args()
 
+    build_ipk = args.format in ("all", "ipk")
+    build_apk = args.format in ("all", "apk")
+
     if args.list_archs:
         for a in ARCH_TABLE:
             mark = "built" if os.path.exists(a.binary_path()) else "missing"
-            log(f"  {a.key:<22} rust-target={a.rust_target:<34} arch(apk)={a.apk_arch:<22} [{mark}]")
+            log(f"  {a.key:<22} rust-target={a.rust_target:<34} arch(apk/ipk)={a.apk_arch:<22} [{mark}]")
         return 0
 
     os.makedirs(PKG_DIR, exist_ok=True)
     os.makedirs(BIN_OUT_DIR, exist_ok=True)
 
-    # --- 1. 签名金钥（持久化，不再每次换） ---
-    private_key, _key_origin = load_or_create_signing_key()
-    pub_pem = public_key_pem(private_key)
-    pub_key_path = args.key_out or os.path.join(PKG_DIR, PUB_KEY_NAME)
-    key_parent = os.path.dirname(pub_key_path)
-    if key_parent:
-        os.makedirs(key_parent, exist_ok=True)
-    with open(pub_key_path, "wb") as f:
-        f.write(pub_pem)
-    fingerprint = public_key_fingerprint(private_key)
-    log(f"[+] Signing public key: {pub_key_path}")
-    log(f"[+] Signing key SHA256: {fingerprint}")
-    log("    (installed devices verify packages against this key, so it must stay stable;")
-    log(f"     ship {PUB_KEY_NAME} to devices and never regenerate it without a migration plan)")
+    # --- 1. 签名金钥（仅构建 APK 时需要，持久化不再每次换） ---
+    private_key = None
+    if build_apk:
+        private_key, _key_origin = load_or_create_signing_key()
+        pub_pem = public_key_pem(private_key)
+        pub_key_path = args.key_out or os.path.join(PKG_DIR, PUB_KEY_NAME)
+        key_parent = os.path.dirname(pub_key_path)
+        if key_parent:
+            os.makedirs(key_parent, exist_ok=True)
+        with open(pub_key_path, "wb") as f:
+            f.write(pub_pem)
+        fingerprint = public_key_fingerprint(private_key)
+        log(f"[+] Signing public key: {pub_key_path}")
+        log(f"[+] Signing key SHA256: {fingerprint}")
+        log("    (installed devices verify packages against this key, so it must stay stable;")
+        log(f"     ship {PUB_KEY_NAME} to devices and never regenerate it without a migration plan)")
 
     # --- 2. 来源档案 ---
     init_data = read_file(ROOT_DIR, "openwrt", "luci-app-mwan4", "root", "etc", "init.d", "mwan4")
@@ -768,54 +883,91 @@ def main() -> int:
         log(f"[+] Standalone binary: {standalone_bin} ({os.path.getsize(standalone_bin)} bytes)")
 
         data_entries = build_mwan4_data_entries(bin_data, init_data, uci_config_data, json_config_data)
-        apk_ver = f"{PKG_VERSION}-{APK_RELEASE}"
+        pkg_ver = f"{PKG_VERSION}-{APK_RELEASE}"
+        mwan4_conffiles = ["/etc/config/mwan4", "/etc/mwan4/mwan4.json"]
 
-        create_exact_apk_package(
-            output_path=os.path.join(PKG_DIR, f"{PKG_NAME}_{apk_ver}_{arch.apk_arch}.apk"),
-            pkgname=PKG_NAME,
-            pkgver=apk_ver,
-            arch=arch.apk_arch,
-            desc="Ultra-lightweight Multi-WAN failover & health monitor daemon for OpenWrt 25+",
-            data_entries=data_entries,
-            private_key=private_key,
-            post_install=POST_INSTALL_TEMPLATE,
-            pre_deinstall=PRE_DEINSTALL_TEMPLATE,
-            depends=[arch.libc_dep],
-            provides=[f"cmd:{PKG_NAME}={apk_ver}"],
-        )
+        if build_ipk:
+            create_ipk_package(
+                output_path=os.path.join(PKG_DIR, f"{PKG_NAME}_{pkg_ver}_{arch.apk_arch}.ipk"),
+                pkgname=PKG_NAME,
+                pkgver=pkg_ver,
+                arch=arch.apk_arch,
+                desc="Ultra-lightweight Multi-WAN failover & NSS/nftables balancing daemon for OpenWrt 24",
+                data_entries=data_entries,
+                postinst=POST_INSTALL_TEMPLATE,
+                prerm=IPK_PRERM_TEMPLATE,
+                depends=[arch.libc_dep],
+                conffiles=mwan4_conffiles,
+            )
+
+        if build_apk and private_key is not None:
+            create_exact_apk_package(
+                output_path=os.path.join(PKG_DIR, f"{PKG_NAME}_{pkg_ver}_{arch.apk_arch}.apk"),
+                pkgname=PKG_NAME,
+                pkgver=pkg_ver,
+                arch=arch.apk_arch,
+                desc="Ultra-lightweight Multi-WAN failover & NSS/nftables balancing daemon for OpenWrt 25+",
+                data_entries=data_entries,
+                private_key=private_key,
+                post_install=POST_INSTALL_TEMPLATE,
+                pre_deinstall=PRE_DEINSTALL_TEMPLATE,
+                depends=[arch.libc_dep],
+                provides=[f"cmd:{PKG_NAME}={pkg_ver}"],
+            )
 
         bundle_path = os.path.join(OUTPUT_DIR, f"mwan4-{arch.key}-bundle.tar.gz")
         with open(bundle_path, "wb") as f:
             f.write(compress_gz(make_tar(data_entries + luci_data_entries)))
         log(f"[+] Created offline bundle: {bundle_path} ({os.path.getsize(bundle_path)} bytes)")
 
-    # --- 4. luci-app-mwan4（架构无关包，apk 使用 noarch） ---
-    luci_apk_ver = f"{PKG_VERSION}-{APK_RELEASE}"
-    create_exact_apk_package(
-        output_path=os.path.join(PKG_DIR, f"{LUCI_PKG_NAME}_{luci_apk_ver}_noarch.apk"),
-        pkgname=LUCI_PKG_NAME,
-        pkgver=luci_apk_ver,
-        arch="noarch",
-        desc="LuCI support for MWAN4 multi-WAN failover & balancing (English UI)",
-        data_entries=luci_data_entries,
-        private_key=private_key,
-        post_install=LUCI_POST_INSTALL,
-        depends=[PKG_NAME, "luci-base"],
-    )
+    # --- 4. luci-app-mwan4（架构无关包：opkg 用 all，apk 用 noarch） ---
+    luci_ver = f"{PKG_VERSION}-{APK_RELEASE}"
+    if build_ipk:
+        create_ipk_package(
+            output_path=os.path.join(PKG_DIR, f"{LUCI_PKG_NAME}_{luci_ver}_all.ipk"),
+            pkgname=LUCI_PKG_NAME,
+            pkgver=luci_ver,
+            arch="all",
+            desc="LuCI support for MWAN4 multi-WAN failover & balancing (English UI)",
+            data_entries=luci_data_entries,
+            postinst=LUCI_POST_INSTALL,
+            depends=[PKG_NAME, "luci-base"],
+        )
+        create_ipk_package(
+            output_path=os.path.join(PKG_DIR, f"{LUCI_I18N_PKG_NAME}_{luci_ver}_all.ipk"),
+            pkgname=LUCI_I18N_PKG_NAME,
+            pkgver=luci_ver,
+            arch="all",
+            desc="Chinese (Simplified) translation for luci-app-mwan4",
+            data_entries=i18n_data_entries,
+            postinst=I18N_POST_INSTALL,
+            depends=[LUCI_PKG_NAME, "luci-base"],
+        )
 
-    # --- 4b. luci-i18n-mwan4-zh-cn（可选中文语言包） ---
-    create_exact_apk_package(
-        output_path=os.path.join(PKG_DIR, f"{LUCI_I18N_PKG_NAME}_{luci_apk_ver}_noarch.apk"),
-        pkgname=LUCI_I18N_PKG_NAME,
-        pkgver=luci_apk_ver,
-        arch="noarch",
-        desc="Chinese (Simplified) translation for luci-app-mwan4",
-        data_entries=i18n_data_entries,
-        private_key=private_key,
-        post_install=I18N_POST_INSTALL,
-        depends=[LUCI_PKG_NAME, "luci-base"],
-    )
-    log(f"[+] Created i18n package: {LUCI_I18N_PKG_NAME}_{luci_apk_ver}_noarch.apk")
+    if build_apk and private_key is not None:
+        create_exact_apk_package(
+            output_path=os.path.join(PKG_DIR, f"{LUCI_PKG_NAME}_{luci_ver}_noarch.apk"),
+            pkgname=LUCI_PKG_NAME,
+            pkgver=luci_ver,
+            arch="noarch",
+            desc="LuCI support for MWAN4 multi-WAN failover & balancing (English UI)",
+            data_entries=luci_data_entries,
+            private_key=private_key,
+            post_install=LUCI_POST_INSTALL,
+            depends=[PKG_NAME, "luci-base"],
+        )
+        create_exact_apk_package(
+            output_path=os.path.join(PKG_DIR, f"{LUCI_I18N_PKG_NAME}_{luci_ver}_noarch.apk"),
+            pkgname=LUCI_I18N_PKG_NAME,
+            pkgver=luci_ver,
+            arch="noarch",
+            desc="Chinese (Simplified) translation for luci-app-mwan4",
+            data_entries=i18n_data_entries,
+            private_key=private_key,
+            post_install=I18N_POST_INSTALL,
+            depends=[LUCI_PKG_NAME, "luci-base"],
+        )
+        log(f"[+] Created i18n package: {LUCI_I18N_PKG_NAME}_{luci_ver}_noarch.apk")
 
     # --- 5. 一键安装脚本 ---
     install_sh_path = os.path.join(OUTPUT_DIR, "install.sh")

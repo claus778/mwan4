@@ -7,6 +7,12 @@ USE_PROCD=1
 PROG=/usr/bin/mwan4
 CONF_FILE=/etc/config/mwan4
 
+extra_command "cleanup" "Remove mwan4 nftables rules and ip rules (keep main default route)"
+
+cleanup() {
+	[ -x "$PROG" ] && "$PROG" --cleanup
+}
+
 start_service() {
 	[ -x "$PROG" ] || {
 		logger -t mwan4 "Binary $PROG not executable or not installed"
@@ -21,13 +27,16 @@ start_service() {
 	local enabled
 	config_get_bool enabled global enabled 1
 	[ "$enabled" -eq 1 ] || {
-		logger -t mwan4 "mwan4 is disabled in $CONF_FILE"
+		logger -t mwan4 "mwan4 is disabled in $CONF_FILE; cleaning up nftables and ip rules"
+		"$PROG" --cleanup >/dev/null 2>&1 || true
+		rm -f /tmp/mwan4_status.json /tmp/mwan4_status.json.tmp
 		return 0
 	}
 
-	# 启动前先通过内置 UCI 解析器做一次配置校验，避免错误配置进入 procd 重启循环
-	if ! "$PROG" --check-config "$CONF_FILE"; then
-		logger -t mwan4 "Config $CONF_FILE failed --check-config, aborting start"
+	# 启动前先通过内置 UCI 解析器做一次配置校验，并将具体错误写入系统日志，避免进入 procd 重启循环
+	local check_out
+	if ! check_out=$("$PROG" --check-config "$CONF_FILE" 2>&1); then
+		logger -t mwan4 "Config $CONF_FILE failed --check-config: $check_out"
 		return 1
 	fi
 
@@ -38,6 +47,7 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_set_param file "$CONF_FILE"
+	[ -f /etc/config/network ] && procd_append_param file /etc/config/network
 	procd_close_instance
 	logger -t mwan4 "mwan4 service started directly from UCI $CONF_FILE"
 }
